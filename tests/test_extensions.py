@@ -91,8 +91,16 @@ def main() -> int:
         (one / "link").symlink_to(outside)
         linked, _ = extensions.tree_fingerprint(one)
         (outside / "secret.txt").write_text("b\n", encoding="utf-8")
-        failures += check("fingerprint: a link is recorded, not followed", linked != first and extensions.tree_fingerprint(one)[0] == linked)
+        failures += check("fingerprint: none for a folder with a link that leaves it", linked is None)
         (one / "link").unlink()
+        (one / "alias.md").symlink_to("SKILL.md")
+        inner, _ = extensions.tree_fingerprint(one)
+        failures += check("fingerprint: a link that stays inside is recorded", bool(inner) and inner != first)
+        (one / "alias.md").unlink()
+        names = {"skills@latest": "skills", "@acme/skills@1.2.0": "skills", "github:vercel-labs/skills": "skills",
+                 "npm:skills@2": "skills", "https://github.com/acme/Skills.git#main": "skills", "shadcn@latest": "shadcn"}
+        failures += check("package name: version, scope, registry and alias removed",
+                          all(extensions.package_name(spec) == name for spec, name in names.items()))
         failures += check("fingerprint: a file is not a folder", extensions.tree_fingerprint(one / "SKILL.md")[0] is None)
 
         # --- Approvals: only the user's file ------------------------------------

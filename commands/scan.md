@@ -116,7 +116,9 @@ approve the skill it ships.
 ## 7. Install from the copy
 
 The approval covers that content and nothing else, so the install is done from
-the folder that was scanned, never from the original URL:
+the folder that was scanned, never from the original URL, and **as a command of
+its own**: the hook blocks an install chained to other commands, because they
+could change the folder after the check.
 
 ```
 npx skills add <folder>                          # a skill

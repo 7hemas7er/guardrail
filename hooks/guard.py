@@ -3385,8 +3385,15 @@ def check_extension_install(cmd: str, cwd: str = "", depth: int = 0) -> None:
     It applies in every folder: extensions are installed for the machine, not for a project.
     """
     text = backticks_to_substitutions(strip_inert_heredocs(strip_data_heredocs(re.sub(r"\\\n", " ", cmd))))
-    for segment in shell_segments(text):
-        request = extensions.install_request(without_prefixes(shell_tokens(segment)), cwd)
+    segments = shell_segments(text)
+    for segment in segments:
+        tokens = without_prefixes(shell_tokens(segment))
+        # A `cd` to a literal folder moves what follows: `cd ~/.claude/skills && git clone …`.
+        if len(tokens) == 2 and tokens[0] in ("cd", "pushd") and not extensions.OPAQUE.search(tokens[1]):
+            moved = Path(os.path.expanduser(tokens[1]))
+            cwd = str(moved if moved.is_absolute() else Path(cwd or os.getcwd()) / moved)
+            continue
+        request = extensions.install_request(tokens, cwd)
         if request is None:
             continue
         shown = f"{request.what} from {request.source}" if request.source else request.what
@@ -3395,6 +3402,13 @@ def check_extension_install(cmd: str, cwd: str = "", depth: int = 0) -> None:
                 f"install of an agent extension ({shown}): {request.why}. Run /guardrail:scan on it: it takes a "
                 "local copy, scans and shows it, and after the user's approval the install is done from that copy. "
                 "(guardrail: filesystem-shell-secrets.md)"
+            )
+        # The fingerprint is taken now, the install runs afterwards: anything else in
+        # the same command could change the folder in between (`echo x >> SKILL.md && npx …`).
+        if depth or len(segments) > 1:
+            deny(
+                f"install of an agent extension ({shown}) together with other commands: the folder is checked "
+                "before the command runs, and what runs first could change it. Run the install alone."
             )
         fingerprint, why = extensions.tree_fingerprint(request.folder, time.monotonic() + 5)
         if fingerprint is None:
