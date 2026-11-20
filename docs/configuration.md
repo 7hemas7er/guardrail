@@ -32,6 +32,66 @@ can say. `deny_commands` still wins: a forbidden command stays forbidden even
 inside an approved script, and the exemption covers only the content scan, not
 the command that launches it (`rm -rf "$X" && bash build.sh` stays blocked).
 
+## Agent extensions: `allow_extensions`
+
+A skill or a plugin is instructions and code the agent obeys in every later
+session, on every project. Installing one is checked like running a script: the
+approval is tied to the **content**, never to a name or a URL.
+
+```json
+"allow_extensions": [
+  {"name": "reviewer", "source": "https://github.com/acme/skills", "commit": "3f2c1ab…",
+   "sha256": "8643520a…", "scanned": "2026-11-21", "scanner": "skillspector, static: 12/100"}
+]
+```
+
+```
+/guardrail:scan https://github.com/acme/skills    # copies, scans, shows, records the fingerprint
+/guardrail:scan                                   # what is installed here, approved or not
+python3 hooks/extensions.py fingerprint <folder>  # the fingerprint, by hand
+```
+
+Only `sha256` is read: the fingerprint of the folder (names, content and
+executable bit of every file; links recorded, not followed; `.git` left out).
+The other fields are notes for whoever reads the file later.
+
+What the hook does with it, in every folder, active or not:
+
+| Command | Outcome |
+|---|---|
+| `npx skills add <URL or owner/repo>` (also `bunx`, `pnpm dlx`, `npm exec`), `claude plugin marketplace add <remote>` | blocked: what a remote source serves at install time cannot be checked in advance |
+| the same from a local folder whose fingerprint is approved | allowed |
+| the same from a local folder not approved, or changed since the approval | blocked |
+| `claude plugin install <name>@<marketplace>`, plugin kept inside a marketplace already on disk | allowed if that folder's fingerprint is approved, blocked otherwise |
+| `claude plugin install` of a plugin the marketplace fetches from another repository, or without a marketplace | blocked |
+| `claude plugin update`, `claude plugin marketplace update`, `npx skills update` | blocked: an update is new content, and goes through `/guardrail:scan` again |
+| `git clone <url>` straight into a `.claude/skills` folder | blocked |
+
+The outcome is a block and not a confirmation because in auto mode a
+confirmation is granted by the agent itself.
+
+`allow_extensions` counts **only in `~/.guardrail.json`**. A project's
+`.guardrail.json` arrives with the project: if it counted, a cloned repository
+could approve the very skill it ships.
+
+At session start guardrail fingerprints the user-level skills (`~/.claude/skills`)
+and the installed plugins, and reports once per content those that are not
+approved. It is the only way to notice an install made by hand: `/plugin install`
+in the interface, or a command typed in a terminal, pass through no hook. Project
+skills (`<repo>/.claude/skills`) stay out: they arrive with the code and are
+reviewed with it.
+
+`/guardrail:scan` uses [SkillSpector](https://github.com/NVIDIA/SkillSpector) when
+it is installed, static analysis only unless the user chooses a model provider,
+and always reads the extension itself as well. Without SkillSpector the reading
+is the whole review. guardrail does not install it and never calls it from a hook.
+
+**Stated limits**: an installer the hook does not know by name is not seen, and
+neither is a copy made with `cp` or an archive unpacked into `~/.claude/skills`
+(those writes ask for confirmation, as before, and the session-start check
+reports what arrived). A folder with more than 5,000 files or 64 MiB gets no
+fingerprint and is blocked. MCP servers (`claude mcp add`) are not covered.
+
 ## Shared lists and environment variables
 
 The lists add up with those in `~/.guardrail.json`, if it exists, which however

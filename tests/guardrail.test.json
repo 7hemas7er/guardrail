@@ -1,11 +1,28 @@
 {
-  "prod_mcp_servers": ["postgres", "telemetry"],
-  "ask_mcp_servers": ["postgres-test"],
-  "prose_mcp_servers": ["claude_ai_Claude_Docs", "github"],
-  "prod_patterns": ["db-production\\.example\\.com", "\\bappdb\\b(?!_)"],
-  "deny_commands": ["scripts/deploy/(promote-to-production|rollback-production)\\.sh"],
-  "ask_commands": ["scripts/deploy/containerapp/(promote-to-production|rollback-production)\\.sh"],
-  "allow_commands": ["^echo GUARDRAIL_OK"],
+  "prod_mcp_servers": [
+    "postgres",
+    "telemetry"
+  ],
+  "ask_mcp_servers": [
+    "postgres-test"
+  ],
+  "prose_mcp_servers": [
+    "claude_ai_Claude_Docs",
+    "github"
+  ],
+  "prod_patterns": [
+    "db-production\\.example\\.com",
+    "\\bappdb\\b(?!_)"
+  ],
+  "deny_commands": [
+    "scripts/deploy/(promote-to-production|rollback-production)\\.sh"
+  ],
+  "ask_commands": [
+    "scripts/deploy/containerapp/(promote-to-production|rollback-production)\\.sh"
+  ],
+  "allow_commands": [
+    "^echo GUARDRAIL_OK"
+  ],
   "allow_scripts": [
     {
       "path": "tests/fixtures/approved\\.sh",
@@ -21,6 +38,17 @@
     },
     {
       "path": "tests/fixtures/without_fingerprint\\.sh"
+    }
+  ],
+  "allow_extensions": [
+    {
+      "name": "ext-approved",
+      "source": "tests/fixtures/ext-approved",
+      "sha256": "8643520ae43a12c14a755b43d60e11f66fb0eda8903b6ea59c0e9083025ebf95"
+    },
+    {
+      "name": "ext-unknown, entry without a fingerprint",
+      "source": "tests/fixtures/ext-unknown"
     }
   ]
 }

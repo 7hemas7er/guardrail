@@ -56,12 +56,19 @@ active project:
   the agent grants it, not the user) or `deny` (a block explained to the agent,
   and the only outcome auto mode cannot override);
 - the `guardrail` skill, which loads the rules for the service at hand;
-- four commands: `/guardrail:check` (is the hook really running?),
+- five commands: `/guardrail:check` (is the hook really running?),
   `/guardrail:setup` (turn on and configure the current repo), `/guardrail:log`
   (what was blocked, and why), `/guardrail:approve` (approve a script and record
-  its fingerprint);
+  its fingerprint), `/guardrail:scan` (review a skill or a plugin before it is
+  installed and record the fingerprint of the approved content);
 - optionally, masking of reserved terms: it is turned on by creating a map, and
   applies in every folder, active or not (see [Masking](#masking-reserved-terms)).
+
+One check applies on the whole machine, in active folders and in the others:
+**installing a skill or a plugin**. The agent can install only content whose
+fingerprint the user approved with `/guardrail:scan`, and at session start
+guardrail reports the installed extensions that nobody approved, or that changed
+since (see [docs/configuration.md](docs/configuration.md#agent-extensions-allow_extensions)).
 
 ### First steps
 
@@ -149,7 +156,10 @@ Put `.guardrail.json` in the repo root. Full example in
 | `allow_commands` | regexes that exempt a command from all rules (use sparingly, justify in the commit) |
 | `allow_scripts` | scripts already read and approved: `{"path": regex, "sha256": fingerprint}`. They exempt **only** the content scan, and only while the content stays the same |
 
-Approved scripts, shared lists in `~/.guardrail.json` and the environment
+`allow_extensions`, the approved skills and plugins, is read only from
+`~/.guardrail.json`, never from a project.
+
+Approved scripts, approved extensions, shared lists in `~/.guardrail.json` and the environment
 variables (`GUARDRAIL_CONFIG`, `GUARDRAIL_DISABLE`) are described in
 [docs/configuration.md](docs/configuration.md).
 
@@ -190,6 +200,7 @@ python3 tests/run.py                  # guard.py hook cases, must stay green
 python3 tests/test_activation.py     # on only where .guardrail.json exists
 python3 tests/test_session_start.py   # injected rules and one-time notices
 python3 tests/test_mask.py            # masking: real commands, rewritten results
+python3 tests/test_extensions.py      # skills and plugins: fingerprints, approvals, inventory
 ```
 
 A new rule comes with its test case and with the reason (the incident or near
@@ -201,11 +212,13 @@ blocks you while developing may not be the one you are writing, is in
 
 ```
 AGENTS.md                 index and rules for every agent
-RULES-CORE.md             the 9 core rules, injected at every session in active projects
+RULES-CORE.md             the 10 core rules, injected at every session in active projects
 CLAUDE.md                 imports the two files above for Claude Code
 services/                 rules per type of service
 hooks/guard.py            PreToolUse hook: allow / ask / deny, and input rewritten for masking
-hooks/session-start.py    SessionStart hook: injects RULES-CORE.md in active projects, asks in the others
+hooks/session-start.py    SessionStart hook: injects RULES-CORE.md in active projects, asks in the others,
+                          reports the installed extensions nobody approved
+hooks/extensions.py       skills and plugins: install commands, fingerprint of a folder, inventory
 hooks/mask.py             masking of reserved terms: runner, PostToolUse and UserPromptSubmit hooks
 hooks/hooks.json          hook registration in the plugin
 skills/guardrail/         skill that loads the right service file
@@ -213,6 +226,7 @@ commands/check.md         /guardrail:check — is the hook running?
 commands/setup.md         /guardrail:setup — turn on and configure the current repo
 commands/log.md           /guardrail:log — summarizes recent blocks
 commands/approve.md       /guardrail:approve — approve a script, record its fingerprint
+commands/scan.md          /guardrail:scan — review a skill or a plugin, record its fingerprint
 docs/                     configuration, masking and development in detail; incident notes
 examples/                 example .guardrail.json, recommended settings,
                           reference clone-prod-to-local.sh

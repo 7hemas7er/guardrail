@@ -25,3 +25,6 @@
    Explain to the user what you wanted to do and why; they decide.
 9. **Auto mode is not a licence.** Before an irreversible action, reason as if
    the user were watching: show the plan, then act.
+10. **A skill or a plugin is code you will obey.** Never install one from a URL
+   or a marketplace on your own: `/guardrail:scan` takes a copy, shows it to the
+   user and records what they approved; the install is done from that copy.

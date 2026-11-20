@@ -139,6 +139,19 @@ def notices(cwd: Path) -> list[tuple[str, str]]:
     return []
 
 
+def extension_notices() -> list[tuple[str, str]]:
+    """Skills and plugins on this machine whose content nobody approved. It is how an
+    install made by hand (`/plugin install`, a terminal) gets noticed: no hook sees it.
+    One key per content: an extension that changes is reported again."""
+    try:
+        import extensions
+
+        missing = extensions.unapproved(exclude=root)
+    except Exception:  # noqa: BLE001 — the inventory must never break the session start
+        return []
+    return [(f"extension:{kind}:{name}:{fingerprint[:16]}", f"{kind} {name}") for kind, name, fingerprint in missing]
+
+
 try:
     state = read_json(STATE)
     # Old state files (before the English keys) are read as well: `avvisi_mostrati`
@@ -149,12 +162,24 @@ try:
         for key in (state.get(name) if isinstance(state.get(name), list) else [])
     ]
     new = [(key, text) for key, text in notices(cwd) if key not in seen]
+    # Applies in every folder, active or not: extensions belong to the machine.
+    fresh = [(key, label) for key, label in extension_notices() if key not in seen]
+    if fresh:
+        labels = [label for _, label in fresh]
+        listed = ", ".join(labels[:12]) + (f" and {len(labels) - 12} more" if len(labels) > 12 else "")
+        new.append((
+            "",
+            f"{len(labels)} agent extension(s) on this machine have content that was never approved, or that changed "
+            f"since the approval: {listed}. Skills and plugins are instructions the agent obeys in every session. "
+            "`/guardrail:scan` without arguments lists them; `/guardrail:scan <name>` reviews one and records its "
+            "fingerprint. This is reported once per content.",
+        ))
     if new:
         print("\n<!-- guardrail: to report to the user in the first message, one line per point -->")
         for _, text in new:
             print(f"- {text}")
         STATE.parent.mkdir(parents=True, exist_ok=True)
-        state["notices_shown"] = seen + [key for key, _ in new]
+        state["notices_shown"] = seen + [key for key, _ in new if key] + [key for key, _ in fresh]
         STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 except Exception:  # noqa: BLE001 — a notice must never break the session start
     pass

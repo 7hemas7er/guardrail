@@ -21,7 +21,7 @@ jobs:
           done
       - name: hook syntax
         run: |
-          python3 -m py_compile hooks/guard.py hooks/mask.py hooks/session-start.py tests/run.py tests/test_session_start.py tests/test_mask.py tests/test_activation.py tests/test_mcp.py
+          python3 -m py_compile hooks/guard.py hooks/mask.py hooks/extensions.py hooks/session-start.py tests/run.py tests/test_session_start.py tests/test_mask.py tests/test_activation.py tests/test_mcp.py tests/test_extensions.py
           bash -n hooks/run-python.sh tests/fixtures/*.sh
       - name: guard.py hook cases
         run: python3 tests/run.py -v
@@ -31,6 +31,8 @@ jobs:
         run: python3 tests/test_activation.py
       - name: MCP with deeply nested input
         run: python3 tests/test_mcp.py
+      - name: agent extensions (fingerprints, approvals, inventory)
+        run: python3 tests/test_extensions.py
       - name: session-start (rules, one-time notices)
         run: python3 tests/test_session_start.py
       - name: session-start via run-python.sh

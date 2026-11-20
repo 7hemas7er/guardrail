@@ -5,6 +5,7 @@ python3 tests/run.py                  # guard.py hook cases, must stay green
 python3 tests/test_activation.py     # on only where .guardrail.json exists
 python3 tests/test_session_start.py   # injected rules and one-time notices
 python3 tests/test_mask.py            # masking: real commands, rewritten results
+python3 tests/test_extensions.py      # skills and plugins: fingerprints, approvals, inventory
 ```
 
 ## Test cases

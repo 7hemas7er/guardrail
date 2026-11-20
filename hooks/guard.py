@@ -46,6 +46,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import extensions  # hooks/extensions.py: installs of skills and plugins, approved fingerprints
 import mask  # hooks/mask.py: masking of reserved terms, active only with the map
 
 # ---------------------------------------------------------------------------
@@ -3373,6 +3374,43 @@ def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0) -> None:
             ask(f"the script {path.name} touches the guardrail or Claude Code configuration — {found.reason}")
 
 
+def check_extension_install(cmd: str, cwd: str = "", depth: int = 0) -> None:
+    """Installing a skill or a plugin: only content that was read and approved.
+
+    An extension is instructions and code the agent obeys in every later session. A
+    remote source is denied whatever it is, because what it serves at install time is
+    not what anyone read; a local folder passes if its fingerprint is in
+    `allow_extensions` of ~/.guardrail.json, which is what /guardrail:scan records.
+    Deny and not ask: in auto mode a confirmation is granted by the agent itself.
+    It applies in every folder: extensions are installed for the machine, not for a project.
+    """
+    text = backticks_to_substitutions(strip_inert_heredocs(strip_data_heredocs(re.sub(r"\\\n", " ", cmd))))
+    for segment in shell_segments(text):
+        request = extensions.install_request(without_prefixes(shell_tokens(segment)), cwd)
+        if request is None:
+            continue
+        shown = f"{request.what} from {request.source}" if request.source else request.what
+        if request.folder is None:
+            deny(
+                f"install of an agent extension ({shown}): {request.why}. Run /guardrail:scan on it: it takes a "
+                "local copy, scans and shows it, and after the user's approval the install is done from that copy. "
+                "(guardrail: filesystem-shell-secrets.md)"
+            )
+        fingerprint, why = extensions.tree_fingerprint(request.folder, time.monotonic() + 5)
+        if fingerprint is None:
+            deny(f"install of an agent extension ({shown}): its content cannot be fingerprinted ({why}), so it cannot be matched to an approval.")
+        if fingerprint not in extensions.approved_fingerprints():
+            deny(
+                f"install of an agent extension ({shown}): this content is not approved (fingerprint {fingerprint[:12]}… "
+                "is not in allow_extensions of ~/.guardrail.json; if it was approved before, it has changed since). "
+                "Run /guardrail:scan on it. (guardrail: filesystem-shell-secrets.md)"
+            )
+    if depth >= MAX_DEPTH:
+        return
+    for payload in inline_shell_payloads(text):
+        check_extension_install(payload, cwd, depth + 1)
+
+
 def check_write(tool_input: dict, cwd: str) -> None:
     path = target_path(tool_input)
     if path is None:
@@ -3416,6 +3454,11 @@ def decide(payload: dict) -> None:
     tool = payload.get("tool_name", "")
     tool_input = payload.get("tool_input") or {}
     cwd = str(payload.get("cwd") or "")
+
+    # Extensions are installed for the whole machine: the check does not depend on
+    # the folder the session happens to be in.
+    if tool == "Bash":
+        check_extension_install(str(tool_input.get("command", "")), cwd)
 
     # Where guardrail is off only the rules that protect guardrail itself apply.
     # Without them, a session opened in any folder could turn it off or loosen
