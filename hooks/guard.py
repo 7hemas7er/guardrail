@@ -3374,7 +3374,7 @@ def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0) -> None:
             ask(f"the script {path.name} touches the guardrail or Claude Code configuration — {found.reason}")
 
 
-def check_extension_install(cmd: str, cwd: str = "", depth: int = 0) -> None:
+def check_extension_install(cmd: str, cwd: str = "", depth: int = 0, cwd_known: bool = True) -> None:
     """Installing a skill or a plugin: only content that was read and approved.
 
     An extension is instructions and code the agent obeys in every later session. A
@@ -3389,11 +3389,21 @@ def check_extension_install(cmd: str, cwd: str = "", depth: int = 0) -> None:
     for segment in segments:
         tokens = without_prefixes(shell_tokens(segment))
         # A `cd` to a literal folder moves what follows: `cd ~/.claude/skills && git clone …`.
-        if len(tokens) == 2 and tokens[0] in ("cd", "pushd") and not extensions.OPAQUE.search(tokens[1]):
-            moved = Path(os.path.expanduser(tokens[1]))
-            cwd = str(moved if moved.is_absolute() else Path(cwd or os.getcwd()) / moved)
+        # A target that cannot be read leaves the folder unknown for what follows.
+        if tokens and tokens[0] in ("cd", "pushd"):
+            targets = [t for t in tokens[1:] if not t.startswith("-") or t == "-"]
+            if targets and not extensions.OPAQUE.search(targets[-1]) and targets[-1] != "-":
+                moved = Path(os.path.expanduser(targets[-1]))
+                cwd = str(moved if moved.is_absolute() else Path(cwd or os.getcwd()) / moved)
+            elif targets:
+                cwd_known = False
             continue
-        request = extensions.install_request(tokens, cwd)
+        # `npx -c '…'` hands a string to a shell: judged as the commands it contains.
+        call = extensions.runner_call(tokens)
+        if call is not None and depth < MAX_DEPTH:
+            check_extension_install(call, cwd, depth + 1, cwd_known)
+            continue
+        request = extensions.install_request(tokens, cwd, cwd_known)
         if request is None:
             continue
         shown = f"{request.what} from {request.source}" if request.source else request.what
@@ -3422,7 +3432,7 @@ def check_extension_install(cmd: str, cwd: str = "", depth: int = 0) -> None:
     if depth >= MAX_DEPTH:
         return
     for payload in inline_shell_payloads(text):
-        check_extension_install(payload, cwd, depth + 1)
+        check_extension_install(payload, cwd, depth + 1, cwd_known)
 
 
 def check_write(tool_input: dict, cwd: str) -> None:

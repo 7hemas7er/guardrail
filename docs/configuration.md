@@ -92,8 +92,9 @@ is the whole review. guardrail does not install it and never calls it from a hoo
 neither is a copy made with `cp` or an archive unpacked into `~/.claude/skills`
 (those writes ask for confirmation, as before, and the session-start check
 reports what arrived). A folder with more than 5,000 files or 64 MiB gets no
-fingerprint and is blocked. A `cd` to a folder built by the shell (`cd "$DIR"`) is
-not followed, so a clone after it is judged from the session's folder. The check
+fingerprint and is blocked. After a `cd` to a folder built by the shell (`cd "$DIR"`)
+a clone is blocked unless it names an absolute destination: where it would land
+cannot be read. The check
 and the install are two moments: a second process that changes the approved folder
 in between is not seen, and the session-start check is what reports the result. MCP servers (`claude mcp add`) are not covered.
 
