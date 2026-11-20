@@ -52,7 +52,8 @@ python3 hooks/extensions.py fingerprint <folder>  # the fingerprint, by hand
 ```
 
 Only `sha256` is read: the fingerprint of the folder (names, content and
-executable bit of every file; links recorded, not followed; `.git` left out).
+executable bit of every file; `.git` left out). A folder with a link that leaves
+it gets no fingerprint: what it would install is not all in the folder.
 The other fields are notes for whoever reads the file later.
 
 What the hook does with it, in every folder, active or not:
@@ -60,7 +61,8 @@ What the hook does with it, in every folder, active or not:
 | Command | Outcome |
 |---|---|
 | `npx skills add <URL or owner/repo>` (also `bunx`, `pnpm dlx`, `npm exec`), `claude plugin marketplace add <remote>` | blocked: what a remote source serves at install time cannot be checked in advance |
-| the same from a local folder whose fingerprint is approved | allowed |
+| the same from a local folder whose fingerprint is approved, as the only command | allowed |
+| the same together with other commands (`… && npx skills add ./copy`, inside `bash -c`) | blocked: the folder is checked before the command runs, and what runs first could change it |
 | the same from a local folder not approved, or changed since the approval | blocked |
 | `claude plugin install <name>@<marketplace>`, plugin kept inside a marketplace already on disk | allowed if that folder's fingerprint is approved, blocked otherwise |
 | `claude plugin install` of a plugin the marketplace fetches from another repository, or without a marketplace | blocked |
@@ -90,7 +92,10 @@ is the whole review. guardrail does not install it and never calls it from a hoo
 neither is a copy made with `cp` or an archive unpacked into `~/.claude/skills`
 (those writes ask for confirmation, as before, and the session-start check
 reports what arrived). A folder with more than 5,000 files or 64 MiB gets no
-fingerprint and is blocked. MCP servers (`claude mcp add`) are not covered.
+fingerprint and is blocked. A `cd` to a folder built by the shell (`cd "$DIR"`) is
+not followed, so a clone after it is judged from the session's folder. The check
+and the install are two moments: a second process that changes the approved folder
+in between is not seen, and the session-start check is what reports the result. MCP servers (`claude mcp add`) are not covered.
 
 ## Shared lists and environment variables
 

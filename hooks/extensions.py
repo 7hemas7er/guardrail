@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -39,11 +40,12 @@ MAX_BYTES = 64 * 1024 * 1024
 SKIPPED_DIRS = frozenset({".git", "__pycache__"})
 
 # Launchers that download and run a package: `npx skills add …`.
-RUNNERS = {"npx": 0, "bunx": 0, "pnpx": 0, "pnpm": 1, "yarn": 1, "npm": 1}
+RUNNERS = {"npx": 0, "bunx": 0, "pnpx": 0, "pnpm": 1, "yarn": 1, "npm": 1, "bun": 1}
 RUNNER_SUBCOMMANDS = frozenset({"dlx", "exec", "x"})
 RUNNER_VALUE_FLAGS = frozenset({"-p", "--package", "-c", "--call", "--registry", "--cache", "--userconfig"})
-# The `skills` installer (and its versions: skills@latest, skills@1.4.2).
-SKILLS_PACKAGE = re.compile(r"^(?:skills|add-skill|openskills)(?:@[\w.\-^~]+)?$")
+RUNNER_CALL_FLAGS = frozenset({"-c", "--call"})
+# The installers of skills, by the base name of the package.
+SKILLS_PACKAGES = frozenset({"skills", "add-skill", "openskills"})
 SKILLS_INSTALL = frozenset({"add", "install", "i", "a", "update", "upgrade"})
 CLAUDE_VALUE_FLAGS = frozenset({"--scope", "-s", "--settings", "--model", "--add-dir"})
 OPAQUE = re.compile(r"[$`*?{}]|\(\)")
@@ -61,9 +63,9 @@ def claude_home() -> Path:
 def tree_fingerprint(root: Path, deadline: float | None = None) -> tuple[str | None, str]:
     """(sha256 of the folder's content, "") or (None, why it was not taken).
 
-    Names, content and the executable bit of every file count; links are recorded as
-    links (where they point), not followed: a link out of the folder would otherwise
-    bring in content that is not the extension's, or hide what it points to.
+    Names, content and the executable bit of every file count. A link that stays inside
+    the folder is recorded as a link; a folder with a link that leaves it gets no
+    fingerprint at all, because what it would install is not all in the folder.
     """
     try:
         root = root.resolve()
@@ -98,6 +100,12 @@ def tree_fingerprint(root: Path, deadline: float | None = None) -> tuple[str | N
         digest.update(relative.encode("utf-8", "surrogateescape") + b"\0")
         try:
             if path.is_symlink():
+                # A link inside the folder points to content that is fingerprinted anyway.
+                # One that leaves it would make the installed extension depend on files
+                # nobody read and that can change without the fingerprint noticing.
+                real = path.resolve()
+                if real != root and root not in real.parents:
+                    return None, f"a link leaves the folder: {relative}"
                 digest.update(b"L" + os.readlink(path).encode("utf-8", "surrogateescape") + b"\0")
                 continue
             info = path.stat()
@@ -146,6 +154,21 @@ def approved_fingerprints() -> set[str]:
 # ---------------------------------------------------------------------------
 # Install commands
 # ---------------------------------------------------------------------------
+
+def package_name(spec: str) -> str:
+    """The base name of what a runner would execute: `skills` for `skills@latest`,
+    `@scope/skills@1.2`, `github:vercel-labs/skills`, `npm:skills`, a Git URL ending
+    in `/skills.git`. The version, the scope, the registry and the alias do not change
+    which program runs."""
+    spec = spec.strip().rstrip("/")
+    if "#" in spec:
+        spec = spec.split("#", 1)[0]
+    at = spec.rfind("@")
+    if at > 0 and "/" not in spec[at:] and ":" not in spec[at:]:
+        spec = spec[:at]
+    name = re.split(r"[/:]", spec)[-1]
+    return name.removesuffix(".git").lower()
+
 
 class Install:
     """What a command would install. `folder` is set only for a local source that
@@ -245,11 +268,24 @@ def install_request(tokens: list[str], cwd: str = "") -> Install | None:
             if not args or args[0] not in RUNNER_SUBCOMMANDS:
                 return None
             args = args[1:]
+        # `npx -p skills -c 'skills add …'`: the command is the string after -c.
+        for index, arg in enumerate(args[:-1]):
+            if arg in RUNNER_CALL_FLAGS:
+                try:
+                    return install_request(shlex.split(args[index + 1]), cwd)
+                except ValueError:
+                    return install_request(args[index + 1].split(), cwd)
         rest = _positionals(args, RUNNER_VALUE_FLAGS)
         if not rest:
             return None
         program, args = rest[0], args[args.index(rest[0]) + 1:]
-    if SKILLS_PACKAGE.match(program):
+        if OPAQUE.search(program):
+            words = _positionals(args, frozenset())
+            if words and words[0] in ("add", "install", "i"):
+                return Install("package", program, why="the package the runner would execute is built by the shell and cannot be read here, and it is asked to add or install something")
+            return None
+        program = package_name(program)
+    if program in SKILLS_PACKAGES:
         words = _positionals(args, frozenset({"--skill", "-s", "--agent", "-a"}))
         if not words or words[0] not in SKILLS_INSTALL:
             return None
@@ -272,6 +308,14 @@ def install_request(tokens: list[str], cwd: str = "") -> Install | None:
         return None
 
     if program == "git" and "clone" in args:
+        # `git -C <dir> clone`: the clone lands relative to <dir>, not to the cwd.
+        before = args[:args.index("clone")]
+        for index, arg in enumerate(before[:-1]):
+            if arg == "-C":
+                if OPAQUE.search(before[index + 1]):
+                    return None
+                moved = Path(os.path.expanduser(before[index + 1]))
+                cwd = str(moved if moved.is_absolute() else Path(cwd or os.getcwd()) / moved)
         words = _positionals(args[args.index("clone") + 1:], frozenset({"-b", "--branch", "--depth", "-o", "--origin", "-c", "--config", "--reference", "--separate-git-dir", "-j", "--jobs", "--filter"}))
         if not words:
             return None
