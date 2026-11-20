@@ -632,3 +632,33 @@
 {"name": "commit review 2026-12-01: a source inside a function written with spaces", "tool_name": "Bash", "tool_input": {"command": "f ( ) { source env.sh; }; S=/tmp/claude-1000/a/scratchpad/q; f; rm -rf $S/a"}, "expect": "deny"}
 {"name": "commit review 2026-12-01: a quoted > between ssh arguments does not hide what follows", "tool_name": "Bash", "tool_input": {"command": "ssh h 'echo hi' '>' 'x; rm -rf ~'"}, "expect": "deny"}
 {"name": "commit review 2026-12-01 (2): a ^-anchored project rule still matches a string passed to a shell after a source", "config": "tests/guardrail.anchored.test.json", "tool_name": "Bash", "tool_input": {"command": "source env.sh; bash -c 'scripts/deploy/anchored.sh'"}, "expect": "ask"}
+{"name": "extension install: skill from a GitHub URL", "tool_name": "Bash", "tool_input": {"command": "npx skills add https://github.com/acme/skills --skill reviewer"}, "expect": "deny", "reason_contains": "remote source"}
+{"name": "extension install: skill from the owner/repo shorthand, pinned installer, -y", "tool_name": "Bash", "tool_input": {"command": "npx -y skills@latest add acme/skills"}, "expect": "deny", "reason_contains": "remote source"}
+{"name": "extension install: owner/repo stays remote even if a folder with that name exists", "tool_name": "Bash", "tool_input": {"command": "npx skills add tests/fixtures"}, "expect": "deny", "reason_contains": "remote source"}
+{"name": "extension install: local folder whose fingerprint is approved", "tool_name": "Bash", "tool_input": {"command": "npx skills add ./tests/fixtures/ext-approved"}, "expect": "allow"}
+{"name": "extension install: local folder nobody approved", "tool_name": "Bash", "tool_input": {"command": "npx skills add ./tests/fixtures/ext-unknown"}, "expect": "deny", "reason_contains": "not approved"}
+{"name": "extension install: an entry without a fingerprint approves nothing", "tool_name": "Bash", "tool_input": {"command": "npx skills add ./tests/fixtures/ext-unknown -a claude-code"}, "expect": "deny", "reason_contains": "not approved"}
+{"name": "extension install: source in a variable", "tool_name": "Bash", "tool_input": {"command": "npx skills add \"$SRC\""}, "expect": "deny", "reason_contains": "built by the shell"}
+{"name": "extension install: no source at all", "tool_name": "Bash", "tool_input": {"command": "npx skills add"}, "expect": "deny", "reason_contains": "no source"}
+{"name": "extension install: bunx", "tool_name": "Bash", "tool_input": {"command": "bunx skills add acme/skills"}, "expect": "deny"}
+{"name": "extension install: pnpm dlx", "tool_name": "Bash", "tool_input": {"command": "pnpm dlx skills add acme/skills"}, "expect": "deny"}
+{"name": "extension install: npm exec --", "tool_name": "Bash", "tool_input": {"command": "npm exec -- skills add acme/skills"}, "expect": "deny"}
+{"name": "extension install: behind sudo and env", "tool_name": "Bash", "tool_input": {"command": "sudo env CI=1 npx skills add acme/skills"}, "expect": "deny"}
+{"name": "extension install: inside bash -c", "tool_name": "Bash", "tool_input": {"command": "bash -c 'npx skills add acme/skills'"}, "expect": "deny"}
+{"name": "extension install: after another command", "tool_name": "Bash", "tool_input": {"command": "cd /tmp && npx skills add acme/skills"}, "expect": "deny"}
+{"name": "extension install: skills update fetches again", "tool_name": "Bash", "tool_input": {"command": "npx skills update"}, "expect": "deny", "reason_contains": "update"}
+{"name": "extension install: plugin from a marketplace that is not on the machine", "tool_name": "Bash", "tool_input": {"command": "claude plugin install helper@no-such-marketplace-xyz"}, "expect": "deny", "reason_contains": "not on this machine"}
+{"name": "extension install: plugin without a marketplace", "tool_name": "Bash", "tool_input": {"command": "claude plugin install helper"}, "expect": "deny", "reason_contains": "without an explicit marketplace"}
+{"name": "extension install: plugin update", "tool_name": "Bash", "tool_input": {"command": "claude plugin update helper@some-market"}, "expect": "deny", "reason_contains": "update"}
+{"name": "extension install: remote marketplace", "tool_name": "Bash", "tool_input": {"command": "claude plugin marketplace add acme/claude-plugins"}, "expect": "deny", "reason_contains": "remote source"}
+{"name": "extension install: local marketplace, approved content", "tool_name": "Bash", "tool_input": {"command": "claude plugin marketplace add ./tests/fixtures/ext-approved"}, "expect": "allow"}
+{"name": "extension install: clone straight into the user's skills", "tool_name": "Bash", "tool_input": {"command": "git clone https://github.com/acme/skill ~/.claude/skills/acme"}, "expect": "deny", "reason_contains": "skills folder"}
+{"name": "extension install: clone into a project's skills", "tool_name": "Bash", "tool_input": {"command": "git clone --depth 1 https://github.com/acme/skill .claude/skills/acme"}, "expect": "deny", "reason_contains": "skills folder"}
+{"name": "extension install: clone with the skills folder as working directory", "tool_name": "Bash", "tool_input": {"command": "git clone https://github.com/acme/skill"}, "expect": "deny", "reason_contains": "skills folder", "cwd": "/tmp/guardrail-case/.claude/skills"}
+{"name": "extension install: an ordinary clone is not an install", "tool_name": "Bash", "tool_input": {"command": "git clone https://github.com/acme/app /tmp/guardrail-case/app"}, "expect": "allow"}
+{"name": "extension install: listing skills installs nothing", "tool_name": "Bash", "tool_input": {"command": "npx skills list"}, "expect": "allow"}
+{"name": "extension install: another package with an add subcommand", "tool_name": "Bash", "tool_input": {"command": "npx shadcn add button"}, "expect": "allow"}
+{"name": "extension install: listing plugins installs nothing", "tool_name": "Bash", "tool_input": {"command": "claude plugin list"}, "expect": "allow"}
+{"name": "extension install: the command quoted as text", "tool_name": "Bash", "tool_input": {"command": "echo 'npx skills add acme/skills'"}, "expect": "allow"}
+{"name": "extension install: the command searched for", "tool_name": "Bash", "tool_input": {"command": "grep -rn 'skills add' docs/"}, "expect": "allow"}
+{"name": "extension install: the command in a commit message", "tool_name": "Bash", "tool_input": {"command": "git commit -m 'docs: explain npx skills add acme/skills'"}, "expect": "allow"}
