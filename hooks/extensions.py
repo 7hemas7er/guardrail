@@ -255,8 +255,13 @@ def skills_folder(path: Path) -> bool:
 
 
 def runner_call(tokens: list[str]) -> str | None:
-    """The shell string of `npx -c '…'` / `npm exec --call '…'`, or None. Only among
-    the runner's own options: after the package, `-c` belongs to the package."""
+    """The shell string of `npx -c '…'` / `npm exec --call '…'`, or None.
+
+    Any `-c`/`--call` among the runner's arguments counts, wherever it stands. Telling
+    the runner's own options from the package's would need the full list of the flags
+    of npm, pnpm, yarn and bun that take a value, and one missing from it would hide
+    the string (`npx --loglevel silent -c '…'`). Reading as a command a string that
+    was a package's own `-c` value costs nothing unless it spells an install."""
     if not tokens or os.path.basename(tokens[0]) not in RUNNERS:
         return None
     args = tokens[1:]
@@ -264,12 +269,10 @@ def runner_call(tokens: list[str]) -> str | None:
         if not args or args[0] not in RUNNER_SUBCOMMANDS:
             return None
         args = args[1:]
-    index = 0
-    while index < len(args) and args[index].startswith("-") and args[index] != "--":
-        flag, _, inline = args[index].partition("=")
+    for index, arg in enumerate(args):
+        flag, _, inline = arg.partition("=")
         if flag in RUNNER_CALL_FLAGS:
             return inline if inline else (args[index + 1] if index + 1 < len(args) else "")
-        index += 1 if inline or flag not in RUNNER_VALUE_FLAGS else 2
     return None
 
 
@@ -287,9 +290,8 @@ def install_request(tokens: list[str], cwd: str = "", cwd_known: bool = True) ->
             if not args or args[0] not in RUNNER_SUBCOMMANDS:
                 return None
             args = args[1:]
-        # `npx -c '…'` runs a shell string: the caller judges it as one (`runner_call`).
-        if runner_call(tokens) is not None:
-            return None
+        # A `-c '…'` string is judged apart, as a shell string (`runner_call`); the
+        # command is read here as well, in case the `-c` belonged to the package.
         rest = _positionals(args, RUNNER_VALUE_FLAGS)
         if not rest:
             return None
