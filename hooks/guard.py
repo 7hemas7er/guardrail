@@ -3399,8 +3399,7 @@ def check_extension_install(cmd: str, cwd: str = "", depth: int = 0, cwd_known: 
                 cwd_known = False
             continue
         # `npx -c '…'` hands a string to a shell: judged as the commands it contains.
-        call = extensions.runner_call(tokens)
-        if call is not None:
+        for call in extensions.runner_calls(tokens):
             if depth >= MAX_DEPTH:
                 deny("a package runner's -c string nested too deep to be read: it could install an agent extension.")
             check_extension_install(call, cwd, depth + 1, cwd_known)
