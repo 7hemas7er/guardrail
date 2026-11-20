@@ -27,7 +27,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import sys
 import time
 from pathlib import Path
@@ -255,9 +254,29 @@ def skills_folder(path: Path) -> bool:
     return any(parts[i] == ".claude" and parts[i + 1] == "skills" for i in range(len(parts) - 1))
 
 
-def install_request(tokens: list[str], cwd: str = "") -> Install | None:
+def runner_call(tokens: list[str]) -> str | None:
+    """The shell string of `npx -c '…'` / `npm exec --call '…'`, or None. Only among
+    the runner's own options: after the package, `-c` belongs to the package."""
+    if not tokens or os.path.basename(tokens[0]) not in RUNNERS:
+        return None
+    args = tokens[1:]
+    if RUNNERS[os.path.basename(tokens[0])]:
+        if not args or args[0] not in RUNNER_SUBCOMMANDS:
+            return None
+        args = args[1:]
+    index = 0
+    while index < len(args) and args[index].startswith("-") and args[index] != "--":
+        flag, _, inline = args[index].partition("=")
+        if flag in RUNNER_CALL_FLAGS:
+            return inline if inline else (args[index + 1] if index + 1 < len(args) else "")
+        index += 1 if inline or flag not in RUNNER_VALUE_FLAGS else 2
+    return None
+
+
+def install_request(tokens: list[str], cwd: str = "", cwd_known: bool = True) -> Install | None:
     """The extension install in a command already split into tokens and stripped of
-    `sudo`, `env` and the like; None if the command installs none."""
+    `sudo`, `env` and the like; None if the command installs none. `cwd_known` is
+    false after a `cd` whose target could not be read."""
     if not tokens:
         return None
     program = os.path.basename(tokens[0])
@@ -268,21 +287,17 @@ def install_request(tokens: list[str], cwd: str = "") -> Install | None:
             if not args or args[0] not in RUNNER_SUBCOMMANDS:
                 return None
             args = args[1:]
-        # `npx -p skills -c 'skills add …'`: the command is the string after -c.
-        for index, arg in enumerate(args[:-1]):
-            if arg in RUNNER_CALL_FLAGS:
-                try:
-                    return install_request(shlex.split(args[index + 1]), cwd)
-                except ValueError:
-                    return install_request(args[index + 1].split(), cwd)
+        # `npx -c '…'` runs a shell string: the caller judges it as one (`runner_call`).
+        if runner_call(tokens) is not None:
+            return None
         rest = _positionals(args, RUNNER_VALUE_FLAGS)
         if not rest:
             return None
         program, args = rest[0], args[args.index(rest[0]) + 1:]
         if OPAQUE.search(program):
             words = _positionals(args, frozenset())
-            if words and words[0] in ("add", "install", "i"):
-                return Install("package", program, why="the package the runner would execute is built by the shell and cannot be read here, and it is asked to add or install something")
+            if words and words[0] in SKILLS_INSTALL:
+                return Install("package", program, why="the package the runner would execute is built by the shell and cannot be read here, and it is asked to add, install or update something")
             return None
         program = package_name(program)
     if program in SKILLS_PACKAGES:
@@ -313,7 +328,8 @@ def install_request(tokens: list[str], cwd: str = "") -> Install | None:
         for index, arg in enumerate(before[:-1]):
             if arg == "-C":
                 if OPAQUE.search(before[index + 1]):
-                    return None
+                    cwd_known = False
+                    continue
                 moved = Path(os.path.expanduser(before[index + 1]))
                 cwd = str(moved if moved.is_absolute() else Path(cwd or os.getcwd()) / moved)
         words = _positionals(args[args.index("clone") + 1:], frozenset({"-b", "--branch", "--depth", "-o", "--origin", "-c", "--config", "--reference", "--separate-git-dir", "-j", "--jobs", "--filter"}))
@@ -324,6 +340,8 @@ def install_request(tokens: list[str], cwd: str = "") -> Install | None:
             target = Path(cwd or os.getcwd()) / target
         if len(words) > 1 and OPAQUE.search(words[1]):
             return None
+        if not cwd_known and not (len(words) > 1 and Path(os.path.expanduser(words[1])).is_absolute()):
+            return Install("clone", words[0], why="it follows a cd to a folder built by the shell, so where it lands cannot be read here; give the clone an absolute destination")
         if skills_folder(Path(os.path.normpath(target))):
             return Install("skill", words[0], why="a clone straight into a skills folder installs whatever the repository serves now")
     return None
