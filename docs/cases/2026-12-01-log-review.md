@@ -9,17 +9,16 @@ The log alone was not enough: it records only what was stopped, and on spark
 nothing is. So every tool call in the transcripts (`~/.claude/projects`) since
 2026-11-08 was replayed through `guard.decide()`, in memory and without
 writing the log: about 10,600 calls on the first machine, with each project's
-`.guardrail.json`; 53,572 on spark, with the default configuration, which is
+`.guardrail.json`; 55,412 on spark, with the default configuration, which is
 what installing guardrail there as it is would give.
 
 | | first machine, 0.11.9 | first machine, this change | spark, 0.11.9 | spark, this change |
 |---|---|---|---|---|
-| deny | 9 | 8 | 126 | 73 * |
-| ask | 167 | 154 | 1,664 | 1,474 * |
+| deny | 9 | 8 | 127 | 77 |
+| ask | 167 | 154 | 1,695 | 1,490 |
 
-The ask column grows by the new rule (section 1) and shrinks by the rest.
-\* Measured before the fixes of section 6, which only stop more: spark was not
-reachable for the last run.
+The ask column grows by the new rule (section 1, 24 on spark) and shrinks by
+the rest.
 
 ## 1. A recursive `rm` on a literal path outside the project asked nothing
 
@@ -44,7 +43,7 @@ block elsewhere on the line still answers first.
 
 ## 2. Worktrees of the same repository were "outside the project"
 
-On spark, 1,136 of the 1,664 confirmations were "write outside the project",
+On spark, 1,149 of the 1,695 confirmations were "write outside the project",
 and nearly all of them were edits in a `git worktree` of the project itself:
 `~/atlas-wt/review`, `~/repos/atlas-fix`. The project is the git root of the
 working directory, and a linked worktree has its own root.
@@ -58,13 +57,13 @@ folder to point at the project is not enough (`tests/test_activation.py`).
 
 The replay cannot show the whole effect: most of those worktrees were removed
 after their merge, and a path that no longer exists cannot be recognized.
-Of the 1,136, 223 point at worktrees that still exist and no longer ask; about
+Of the 1,149, 223 point at worktrees that still exist and no longer ask; about
 650 point at removed `atlas-*` worktrees. 131 are writes into
 `centrocinofilo-privacy`, a separate repository, and still ask.
 
 ## 3. Cleanups of the session's temporary folder, again
 
-On spark 79 of 98 `rm` blocks were cleanups in the scratchpad or in a folder
+On spark 79 of 99 `rm` blocks were cleanups in the scratchpad or in a folder
 just made by `mktemp`. Five shapes:
 
 ```
@@ -92,7 +91,7 @@ T=$(mktemp -d) && unzip -q app.ipa -d $T; …; rm -rf $T                    (5)
    if mktemp failed, and `rm -rf` of nothing removes nothing. `$T/sub` stays a
    block: with T empty it is `/sub`. RULES-CORE rule 2 names the exception.
 
-On spark the `rm` blocks go from 98 to 55. Of those left, 12 have a `source`
+On spark the `rm` blocks go from 99 to 55. Of those left, 12 have a `source`
 inside a loop or a subshell (`for n in a b; do (source $S/env-$n; rm -rf
 $S/run-$n …)`), 10 a glob after the first component (`$S/jest_main.*`), and
 the rest are paths under `~` or variables the line does not set: blocks as
@@ -139,8 +138,9 @@ of a `.env`, and `grep -lE "…|…" .mcp.json ~/.claude.json` were let through 
 - `grep -n REDIS_HOST .env.example .env.*.example`: a glob of templates. The
   suffix chain of `.env` accepts `*` and `?`; `.env*` and `.env.*` stay secrets.
 - `printf 'ls -la www\n' | bash leggi.sh`: an sftp batch fed to a script, denied
-  six times as code built on the fly. With a script operand, stdin is the
-  script's data; `| bash`, `| bash -s`, `| sh -` stay blocked.
+  six times as code built on the fly. With a script that exists as a file,
+  stdin is the script's data; `| bash`, `| bash -s`, `| bash -c …`, `| sh -`
+  stay blocked (see section 6).
 - `SELECT pg_cancel_backend(…)` on a production MCP server was told to remove
   comments and dollar-quotes it did not have. It is now denied naming the
   function.
@@ -175,10 +175,30 @@ pinned in `tests/cases.jsonl` (`review 2026-12-01: …`):
   inside a `.git` directory never count as a worktree's files, and a worktree
   cannot be the home, contain it, or contain the project.
 
-Left as it is: a worktree can be declared by hand (a `.git` file and two files
-in `<repository>/worktrees/`). Writing that `.git` file outside the project
-asks for confirmation, and the hook protects from an agent that makes a
-mistake, not from one looking for the hole.
+An automated security review of the commit found five more points, pinned as
+`commit review 2026-12-01: …`:
+
+- `export TMPDIR=$HOME; bash -c 'rm -rf $TMPDIR/repos'`: the string passed to a
+  shell was judged alone, and the shell that runs it inherits TMPDIR. This one
+  was already open in 0.11.0–0.11.9. The string is now judged as if TMPDIR were
+  set whenever the line sets it or runs a source/eval, and `check_rm` reads
+  such a string from outside too.
+- `echo … | bash -c 'eval "$(cat)"'`, `ln -sf /dev/stdin x.sh; … | bash x.sh`,
+  `| bash missing.sh`: stdin was taken for data. With `-c` it is code; the
+  script must be a regular file that exists now, found from where the line's
+  `cd`s lead, and not named earlier on the line.
+- `for ((…))`, `f ( ) { … }`, brace bodies, `do`/`done`, `xargs`, `find -exec`:
+  each makes the order of the words useless, and a `source` anywhere taints
+  everything again.
+- `ssh h 'echo hi' '>' 'x; rm -rf ~'`: shlex loses the quotes, so a quoted `>`
+  ended the remote command. A redirection now splits it, and what follows is
+  judged as remote code of its own.
+- A worktree can be declared by hand (a `.git` file and two files in
+  `<repository>/worktrees/`), and writing a `.git` file from the shell asks
+  nothing. Removing a whole worktree with `rm -r` therefore still asks
+  (`git worktree remove` is the way); writing inside one does not. Left as it
+  is: the hook protects from an agent that makes a mistake, not from one
+  forging git metadata.
 
 ## 7. The log
 

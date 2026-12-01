@@ -95,6 +95,7 @@ def _worktrees(home: Path, base: Path) -> int:
     failures += check("a .git file the repository does not list: Write still asks", outcome(home, main_tree, tool=write(claim / "d.py")), "ask")
     failures += check("rm -rf in a worktree of the same repository: asks nothing", outcome(home, main_tree, tool=bash(f"rm -rf {sibling}/build")), "allow")
     failures += check("rm -rf in another repository: asks", outcome(home, main_tree, tool=bash(f"rm -rf {other}/build")), "ask")
+    failures += check("rm -rf of the worktree itself: asks (git worktree remove is the way)", outcome(home, main_tree, tool=bash(f"rm -rf {sibling}")), "ask")
     failures += check("rm -rf in a folder that only claims to be a worktree: asks", outcome(home, main_tree, tool=bash(f"rm -rf {claim}/build")), "ask")
     return failures
 

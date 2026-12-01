@@ -622,3 +622,12 @@
 {"name": "review 2026-12-01: a keystore is still a secret", "tool_name": "Bash", "tool_input": {"command": "cat prod.keystore"}, "expect": "deny"}
 {"name": "review 2026-12-01: deploy.keys is still a secret", "tool_name": "Bash", "tool_input": {"command": "cat deploy.keys"}, "expect": "deny"}
 {"name": "review 2026-12-01: aliased write of a plugin log from inline code: still a change", "tool_name": "Bash", "tool_input": {"command": "python3 -c 'import os,sys; r=os.remove; r(sys.argv[1])' ~/.claude/plugins/data/x/log.jsonl"}, "expect": "deny"}
+{"name": "commit review 2026-12-01: TMPDIR exported before a bash -c string: the string is read with the line", "tool_name": "Bash", "tool_input": {"command": "export TMPDIR=$HOME; bash -c 'rm -rf $TMPDIR/repos'"}, "expect": "deny"}
+{"name": "commit review 2026-12-01: TMPDIR in front of bash -c: the string is read with the line", "tool_name": "Bash", "tool_input": {"command": "TMPDIR=$HOME bash -c 'rm -rf $TMPDIR/repos'"}, "expect": "deny"}
+{"name": "commit review 2026-12-01: a source before an ssh string that deletes under TMPDIR", "tool_name": "Bash", "tool_input": {"command": "source env.sh; bash -c 'rm -rf $TMPDIR/repos'"}, "expect": "deny"}
+{"name": "commit review 2026-12-01: stdin read by the -c string: code", "tool_name": "Bash", "tool_input": {"command": "echo 'ls' | bash -c 'eval \"$(cat)\"'"}, "expect": "deny"}
+{"name": "commit review 2026-12-01: a script linked by the same line: code", "tool_name": "Bash", "tool_input": {"command": "ln -sf /dev/stdin x.sh; printf 'ls' | bash x.sh"}, "expect": "deny"}
+{"name": "commit review 2026-12-01: a script that does not exist: code", "tool_name": "Bash", "tool_input": {"command": "printf 'ls' | bash tests/fixtures/no-such-script.sh"}, "expect": "deny"}
+{"name": "commit review 2026-12-01: a source inside a C-style for loop", "tool_name": "Bash", "tool_input": {"command": "S=/tmp/claude-1000/a/scratchpad/q; for((i=0;i<2;i++)); do rm -rf $S/a; source env.sh; done"}, "expect": "deny"}
+{"name": "commit review 2026-12-01: a source inside a function written with spaces", "tool_name": "Bash", "tool_input": {"command": "f ( ) { source env.sh; }; S=/tmp/claude-1000/a/scratchpad/q; f; rm -rf $S/a"}, "expect": "deny"}
+{"name": "commit review 2026-12-01: a quoted > between ssh arguments does not hide what follows", "tool_name": "Bash", "tool_input": {"command": "ssh h 'echo hi' '>' 'x; rm -rf ~'"}, "expect": "deny"}
