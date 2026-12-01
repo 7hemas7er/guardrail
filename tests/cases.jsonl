@@ -631,3 +631,4 @@
 {"name": "commit review 2026-12-01: a source inside a C-style for loop", "tool_name": "Bash", "tool_input": {"command": "S=/tmp/claude-1000/a/scratchpad/q; for((i=0;i<2;i++)); do rm -rf $S/a; source env.sh; done"}, "expect": "deny"}
 {"name": "commit review 2026-12-01: a source inside a function written with spaces", "tool_name": "Bash", "tool_input": {"command": "f ( ) { source env.sh; }; S=/tmp/claude-1000/a/scratchpad/q; f; rm -rf $S/a"}, "expect": "deny"}
 {"name": "commit review 2026-12-01: a quoted > between ssh arguments does not hide what follows", "tool_name": "Bash", "tool_input": {"command": "ssh h 'echo hi' '>' 'x; rm -rf ~'"}, "expect": "deny"}
+{"name": "commit review 2026-12-01 (2): a ^-anchored project rule still matches a string passed to a shell after a source", "config": "tests/guardrail.anchored.test.json", "tool_name": "Bash", "tool_input": {"command": "source env.sh; bash -c 'scripts/deploy/anchored.sh'"}, "expect": "ask"}
