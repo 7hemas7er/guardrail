@@ -478,9 +478,14 @@ REDIRECTION = re.compile(r"\d*(?:<<<|<>|>>|<|>)(?P<rest>.*)")
 # the command nothing is exempt.
 OPAQUE_SHELL = re.compile(r"(?:^|[;&|({\s])(?:eval|source|\.)\s")
 # Whatever lets later text run before earlier text, or text that is not on the
-# line: loops, functions, traps. With one of them in the command the order of the
+# line: loops (`for ((…))` too), functions (`f ( )`), brace bodies, traps, and the
+# commands that run others (xargs, find -exec; a find that only lists does not). Broad on purpose: a false match
+# only falls back to "a source anywhere taints everything". With one of them in the command the order of the
 # words says nothing about the order of execution.
-BACKWARD_FLOW = re.compile(r"(?:^|[;&|({\s])(?:for|while|until|select|function|trap|coproc)\s|\(\)")
+BACKWARD_FLOW = re.compile(
+    r"(?:^|[;&|({\s])(?:for|while|until|select|function|trap|coproc|do|done|xargs|watch|parallel)(?:\s|$|\(\()"
+    r"|\bfor\s*\(\(|\(\s*\)|(?<!\$)\{|\bfind\b[^;&|\n]*\s-(?:exec|execdir|ok|okdir)\b"
+)
 # `F=$S/final`: a variable built on another one, with a literal suffix or none.
 # An opening quote must close right after the value: in `F="$S/a b"` the value
 # goes on past the space, and what is read here would not be what rm receives.
@@ -754,6 +759,12 @@ def checked_payload_spans(text: str) -> list[tuple[int, int]]:
 def check_rm(cmd: str, checked: list[tuple[int, int]] | None = None) -> None:
     """`checked`: spans already judged as commands of their own (see checked_payload_spans)."""
     names = TempNames(cmd)
+    # The string was judged alone, without the line around it: if the line sets
+    # TMPDIR (`export TMPDIR=/; bash -c 'rm -rf $TMPDIR/home'`) or runs a source or
+    # an eval, the shell that receives the string inherits what the string does not
+    # show, and the outside reading stays (security review of the commit, 2026-12-01).
+    if names.hard or names.opaque:
+        checked = None
     for match in RM_ANY.finditer(cmd):
         if any(a < match.start("args") < b for a, b in checked or []):
             continue
@@ -901,7 +912,9 @@ def check_rm_outside_project(cmd: str, cwd: str, depth: int = 0) -> None:
             path = Path(os.path.normpath(raw))
             if any(is_inside(path, base) for base in roots + temp_roots()):
                 continue
-            if any(same_repository(path, root) for root in roots):
+            # Inside another worktree, not the worktree itself: removing a whole working
+            # tree is `git worktree remove`, and its markers can be written by hand.
+            if any(same_repository(path, root) and git_root(path) != path for root in roots):
                 continue
             ask(
                 f"recursive rm outside the project ({arg}; project: {roots[0]}). The home, other repos and "
@@ -2534,8 +2547,15 @@ def inline_shell_payloads(text: str) -> list[str]:
             while index < len(tokens) and tokens[index] not in SHELL_SEPARATORS:
                 piece = tokens[index]
                 index += 1
+                # The shlex tokens have lost their quotes: `'>'` and `>` look the same.
+                # So a redirection does not end the collection, it splits it: what
+                # follows (`1` of `2>&1`, or `'x; rm -rf ~'` after a quoted `'>'`)
+                # is judged as remote code of its own (security review, 2026-12-01).
                 if host_seen and (set(piece) <= set("<>&") or (piece.isdigit() and index < len(tokens) and tokens[index][:1] in "<>")):
-                    break
+                    if rest:
+                        payloads.append(" ".join(rest))
+                    rest = []
+                    continue
                 if not host_seen:
                     if piece in SSH_VALUE_FLAGS:
                         index += 1
@@ -2559,9 +2579,16 @@ def check_inline_shell(text: str, config: dict, cwd: str, depth: int) -> None:
     """
     if depth >= MAX_DEPTH:
         return
+    # The string runs in a shell that inherits the line's environment: if the line
+    # sets TMPDIR or runs a source/eval, `$TMPDIR` in the string is not the harness's.
+    # Judged alone, `export TMPDIR=$HOME; bash -c 'rm -rf $TMPDIR/repos'` passed, from
+    # 0.11.0 to 0.11.9 (security review of the commit, 2026-12-01). The assignment in
+    # front makes the string's own reading treat TMPDIR as set.
+    names = TempNames(text)
+    inherited = "TMPDIR=; " if names.hard or names.opaque else ""
     for payload in inline_shell_payloads(text):
         try:
-            check_bash(payload, config, cwd, depth + 1)
+            check_bash(inherited + payload, config, cwd, depth + 1)
         except Decision as found:
             raise Decision(
                 found.verdict,
@@ -2608,7 +2635,7 @@ def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0) -> None:
         deny("recursive chmod/chown on the home or on the root: makes the user's environment unusable.")
     if re.search(r"\b(curl|wget)\b[^|;]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", text):
         deny("curl|sh: running code downloaded on the fly. Download the file, read it, then run it.")
-    if any(stdin_is_code(m.group("rest"), cwd) for m in BUILT_CODE_TO_SHELL.finditer(text)):
+    if any(piped_code(text, m, cwd) for m in BUILT_CODE_TO_SHELL.finditer(text)):
         deny("code decoded or built on the fly and passed to sh: unreadable for whoever checks. Write it to a file, then run it.")
 
     # The rules that follow are regexes on the text: they apply only if the program
@@ -2684,10 +2711,28 @@ BUILT_CODE_TO_SHELL = re.compile(
 )
 
 
+def piped_code(text: str, m: re.Match, cwd: str) -> bool:
+    """`m` is `printf … | bash …`: is stdin the code? The script path is read from
+    the directory the line's `cd`s lead to, and a script whose name appears before
+    the pipe (written, copied or linked by the same line) counts as code."""
+    rest = m.group("rest")
+    try:
+        script = next((w for w in shlex.split(rest) if not w.startswith(("-", "+"))), None)
+    except ValueError:
+        return True
+    if script and os.path.basename(script) in text[: m.start("rest")]:
+        return True
+    names = TempNames(text)
+    where = directory_at(text, m.start("rest"), cwd, names.aliases_at(m.start("rest")))
+    if where is not None and where.startswith(SOME_TEMP_FOLDER):
+        where = None  # a temporary folder the line does not spell out: unknown
+    return stdin_is_code(rest, where)
+
+
 SHELL_OPTIONS_WITH_ARGUMENT = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 
 
-def stdin_is_code(rest: str, cwd: str = "") -> bool:
+def stdin_is_code(rest: str, cwd: str | None = "") -> bool:
     """After `… | bash`, is what arrives on stdin the code bash runs?
 
     Yes with no operand (`| bash`, `| bash -x`), with `-s` and with `-` (`| bash -s
@@ -2695,7 +2740,8 @@ def stdin_is_code(rest: str, cwd: str = "") -> bool:
     the code, and it is read and scanned like any other; stdin is its data, as in
     `printf 'ls -la www\n' | bash leggi.sh`, an sftp batch denied six times on
     2026-11-25. With `-c` the code is the string, which check_inline_shell reads.
-    A line that cannot be read counts as code.
+    A line that cannot be read counts as code. With `-c` stdin is still at the
+    string's disposal (`eval "$(cat)"`, `source /dev/stdin`): code.
 
     The script must be a file, not stdin under another name: `| bash /dev/stdin`,
     `/dev/fd/0`, `/proc/self/fd/0`, a link that leads there, or a path the line
@@ -2720,24 +2766,27 @@ def stdin_is_code(rest: str, cwd: str = "") -> bool:
             if not word.startswith("--") and "s" in word[1:]:
                 return True
             if not word.startswith("--") and "c" in word[1:]:
-                return False
+                return True  # `| bash -c 'eval "$(cat)"'` runs stdin all the same
             continue
         return not literal_script_path(word, cwd)
     return True
 
 
-def literal_script_path(word: str, cwd: str) -> bool:
-    """`word` names a script file by a literal path that does not lead to a device or
-    to a process's descriptors."""
-    if re.search(r"[$`<>(){}*?\[\]]", word):
+def literal_script_path(word: str, cwd: str | None) -> bool:
+    """`word` names, by a literal path, a regular file that exists now and does not
+    lead to a device or to a process's descriptors. A file the line is about to
+    create or link (`ln -s /dev/stdin x.sh; … | bash x.sh`) does not exist yet;
+    one it replaces is named earlier on the line, and piped_code catches that."""
+    if cwd is None or re.search(r"[$`<>(){}*?\[\]]", word):
         return False
     path = os.path.expanduser(word)
     if not os.path.isabs(path):
-        path = os.path.join(cwd or os.getcwd(), path)
-    for candidate in (os.path.normpath(path), os.path.realpath(path)):
+        path = os.path.join(cwd, path)
+    real = os.path.realpath(path)
+    for candidate in (os.path.normpath(path), real):
         if candidate == "/dev" or candidate.startswith(("/dev/", "/proc/")):
             return False
-    return True
+    return os.path.isfile(real)
 
 
 RSYNC = re.compile(r"(?:[\w./~-]*/)?rsync")
