@@ -607,9 +607,11 @@ class TempNames:
     never set on the line, so a source anywhere before the rm still taints it.
     """
 
-    def __init__(self, cmd: str) -> None:
+    def __init__(self, cmd: str, inherited: bool = False) -> None:
+        """`inherited`: the line around `cmd` set TMPDIR or ran a source/eval (see
+        check_inline_shell): `$TMPDIR` here is not the harness's either."""
         counts = assigned_names(cmd)
-        self.hard = "TMPDIR" in counts or OPAQUE_SENTINEL in counts
+        self.hard = inherited or "TMPDIR" in counts or OPAQUE_SENTINEL in counts
         self.opaque = [m.start() for m in OPAQUE_SHELL.finditer(cmd)]
         self.unordered = bool(self.opaque) and BACKWARD_FLOW.search(cmd) is not None
         self.aliases: dict[str, tuple[str, int, int, bool]] = {}
@@ -756,9 +758,10 @@ def checked_payload_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def check_rm(cmd: str, checked: list[tuple[int, int]] | None = None) -> None:
-    """`checked`: spans already judged as commands of their own (see checked_payload_spans)."""
-    names = TempNames(cmd)
+def check_rm(cmd: str, checked: list[tuple[int, int]] | None = None, inherited: bool = False) -> None:
+    """`checked`: spans already judged as commands of their own (see checked_payload_spans).
+    `inherited`: the line around `cmd` tainted TMPDIR (see check_inline_shell)."""
+    names = TempNames(cmd, inherited)
     # The string was judged alone, without the line around it: if the line sets
     # TMPDIR (`export TMPDIR=/; bash -c 'rm -rf $TMPDIR/home'`) or runs a source or
     # an eval, the shell that receives the string inherits what the string does not
@@ -2570,7 +2573,7 @@ def inline_shell_payloads(text: str) -> list[str]:
     return payloads
 
 
-def check_inline_shell(text: str, config: dict, cwd: str, depth: int) -> None:
+def check_inline_shell(text: str, config: dict, cwd: str, depth: int, inherited: bool = False) -> None:
     """Analyses the code passed to a shell as a string, with the same rules.
 
     Unlike a script in the repo, here `deny` is not downgraded to `ask`:
@@ -2582,13 +2585,14 @@ def check_inline_shell(text: str, config: dict, cwd: str, depth: int) -> None:
     # The string runs in a shell that inherits the line's environment: if the line
     # sets TMPDIR or runs a source/eval, `$TMPDIR` in the string is not the harness's.
     # Judged alone, `export TMPDIR=$HOME; bash -c 'rm -rf $TMPDIR/repos'` passed, from
-    # 0.11.0 to 0.11.9 (security review of the commit, 2026-12-01). The assignment in
-    # front makes the string's own reading treat TMPDIR as set.
-    names = TempNames(text)
-    inherited = "TMPDIR=; " if names.hard or names.opaque else ""
+    # 0.11.0 to 0.11.9 (security review of the commit, 2026-12-01). The state goes down
+    # as a flag, not as text: an assignment written in front of the string would
+    # change what the project's anchored rules (`^…`) match.
+    names = TempNames(text, inherited)
+    tainted = names.hard or bool(names.opaque)
     for payload in inline_shell_payloads(text):
         try:
-            check_bash(inherited + payload, config, cwd, depth + 1)
+            check_bash(payload, config, cwd, depth + 1, tainted)
         except Decision as found:
             raise Decision(
                 found.verdict,
@@ -2602,7 +2606,7 @@ def shell_text(cmd: str) -> str:
     return quiet_quoted_arguments(backticks_to_substitutions(text))
 
 
-def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0) -> None:
+def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0, inherited: bool = False) -> None:
     text = strip_data_heredocs(re.sub(r"\\\n", " ", cmd))
     check_code_in_heredocs(text, config, cwd, depth)
     # The project regexes look at the text without the bodies of the heredocs directed
@@ -2617,10 +2621,10 @@ def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0) -> None:
     if (pattern := matches_any(config["deny_commands"], project_text)):
         deny(f"command forbidden by the project configuration (.guardrail.json, rule {pattern!r}).")
 
-    check_inline_shell(text, config, cwd, depth)
+    check_inline_shell(text, config, cwd, depth, inherited)
     # What check_inline_shell has just judged is not judged again from outside;
     # beyond MAX_DEPTH it judged nothing, and everything is read from here.
-    check_rm(text, checked_payload_spans(text) if depth < MAX_DEPTH else None)
+    check_rm(text, checked_payload_spans(text) if depth < MAX_DEPTH else None, inherited)
     check_secret_reads(text)
     check_protected_writes(text, cwd)
 
