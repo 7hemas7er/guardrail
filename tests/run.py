@@ -37,6 +37,8 @@ def run_case(case: dict) -> str:
         GUARDRAIL_CONFIG=str(config),
         GUARDRAIL_MASK_MAP=str(mask_map),
         HOME=os.environ.get("HOME", "/home/master"),
+        # The cases' decisions are not real use: they stay out of ~/.claude/guardrail.log.jsonl.
+        GUARDRAIL_LOG=os.devnull,
     )
     env.pop("GUARDRAIL_DISABLE", None)
     # Claude Code gives the hook 10 s (hooks/hooks.json): beyond that, the verdict never

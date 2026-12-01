@@ -17,3 +17,6 @@ __pycache__/
 .idea/
 .vscode/
 .ripgreprc
+
+# repositories made by tests/test_activation.py while it runs
+tests/.wt-*/

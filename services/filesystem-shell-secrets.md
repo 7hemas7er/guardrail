@@ -23,9 +23,14 @@ does not resolve variables.
   `S=$TMPDIR/snap; rm -rf $S/x`. The harness sets `TMPDIR` and tells the agent
   to work there; in October 2026, 150 of the 174 `rm` decisions in real use
   were such cleanups, each retried with the literal path, same effect, one
-  wasted turn. `$TMPDIR` alone, `$TMPDIR/*`, a hidden glob, a variable set
-  twice or set to `$(mktemp -d)` stay forbidden, as does a suffix that with
-  `TMPDIR` empty would be a real top-level directory (`$TMPDIR/usr`).
+  wasted turn. Since 2026-12-01 also a variable built on such a variable
+  (`F=$S/final`), a loop over words written on the line (`for n in 1 2; do
+  rm -rf $S/tree$n`), and a variable set to `$(mktemp -d)` deleted as it is
+  (`T=$(mktemp -d); …; rm -rf $T`: what the command has just made). `$TMPDIR`
+  alone, `$TMPDIR/*`, a hidden glob, a variable set twice, `$T/sub` on a
+  mktemp variable and a `source`/`eval` *between* the assignment and the rm
+  stay forbidden, as does a suffix that with `TMPDIR` empty would be a real
+  top-level directory (`$TMPDIR/usr`).
 - **Never hidden globs.** `.*`, `.[!.]*`, `..?*` take everything that starts
   with a dot, and in a home directory that is everything. If you must remove
   `.cache`, write `.cache`.
@@ -38,6 +43,11 @@ does not resolve variables.
 - **The home directory is not a workspace.** `~/.config`, `~/.claude`,
   `~/.ssh`, `~/.bashrc` are touched only on explicit request, and never with
   recursive commands.
+- **Deleting outside the project asks first**, also with a literal path: until
+  2026-12-01 `rm -rf /home/u/Documents` or `rm -rf ../other-repo/storage`
+  passed, while a `Write` in the same place asked. A worktree of the same
+  repository (`git worktree add ../app-fix`) is the project: there neither
+  writing nor deleting asks.
 - **Secrets**: do not read `.env*`, `*.pem`, keys, tokens; do not print them in
   chat (they end up in the transcript on disk); do not copy them into tracked
   files. Need a value? Ask the user. Need only the variable name? Read
@@ -56,16 +66,17 @@ does not resolve variables.
 |---|---|
 | `rm -r` with a variable target (`$X`, `${X}`), and `rm` (recursive or not) on `~`, `/home/<user>`, system root, `.`, `..`, hidden globs, `*` | BLOCK |
 | Non-recursive `rm` with a variable target (`rm -f "$FILE"`) | CONFIRM |
-| `rm` on `$TMPDIR/<literal>`, `${TMPDIR:-/tmp}/<literal>`, `/tmp/<literal>`, or on a variable the same command sets once to such a path | allowed |
-| `rm` on `$TMPDIR` alone, `$TMPDIR/*`, `$TMPDIR/.[!.]*`, `$TMPDIR/<name>` where `/<name>` exists on the machine | BLOCK |
-| `find … -delete`, `find … -exec rm` | CONFIRM; BLOCK if the find root is one of the targets above |
+| `rm` on `$TMPDIR/<literal>`, `${TMPDIR:-/tmp}/<literal>`, `/tmp/<literal>`, on a variable the same command sets once to such a path (directly or through another such variable), with a literal loop variable as part of the suffix, or on a variable set once to `$(mktemp …)` and deleted as it is | allowed |
+| `rm` on `$TMPDIR` alone, `$TMPDIR/*`, `$TMPDIR/.[!.]*`, `$TMPDIR/<name>` where `/<name>` exists on the machine, `$T/<x>` with T from mktemp, or after a `source`/`eval` that runs between the assignment and the rm | BLOCK |
+| `rm -r` on a literal path outside the project, also relative after a `cd` and inside `ssh host '…'`; a worktree of the same repository and the temporary folders count as inside | CONFIRM |
+| `find … -delete`, `find … -exec rm` | CONFIRM; allowed when every root is a temporary path, without `-L`/`-H`/`-follow`/`-fprint`/`-fls` and with `-exec` only as `rm … {}`; BLOCK if the find root is one of the targets above |
 | `sudo rm` | BLOCK |
 | `sudo <anything else>` | CONFIRM |
 | Recursive `chmod`/`chown` on the home directory or on the root | BLOCK |
-| `mkfs`, `dd of=/dev/`, `chmod 777`, `curl \| sh`, `base64 -d \| sh` | BLOCK |
+| `mkfs`, `dd of=/dev/`, `chmod 777`, `curl \| sh`, `base64 -d \| sh` (not `printf … \| bash script.sh`: there stdin is the script's data) | BLOCK |
 | `git clean -x` | BLOCK |
 | Reading (`Read`) `.env*`, `.secrets`, keys, `.netrc`, `.pgpass`, `.npmrc`, `.git-credentials`, `~/.claude.json`, or inside `~/.ssh`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.gnupg`, `~/.docker/config.json` | BLOCK |
-| `cat`, `grep`, `head`, `sed`… on the same files from the shell | BLOCK |
+| `cat`, `grep`, `head`, `sed`… on the same files from the shell (`.env.*.example` is a glob of templates, not a secret; `Object.keys(` is not a key file) | BLOCK |
 | `source .env` | CONFIRM |
 | Writing from the shell (`>`, `tee`, `cp`, `sed -i`…) to the same files | CONFIRM |
 | Writing (Write/Edit) to `~/.ssh/*`, private keys, `/etc`, `/usr` | BLOCK |
@@ -76,7 +87,7 @@ does not resolve variables.
 | A second name for `.guardrail.json` (`ln`, `cp -l`, `cp -s`) | BLOCK |
 | Writing (Write/Edit) to `.claude/settings.json`, `.claude/settings.local.json`, `.claude/CLAUDE.md` and to a project's `.claude/hooks|commands|skills|agents|rules` | CONFIRM |
 | Writing, from a tool or from the shell, in `~/.claude/plugins` or `~/.claude/hooks` (the code of guardrail itself) | BLOCK |
-| Writing (Write/Edit) outside the current project, the scratchpad and Claude Code's memory | CONFIRM |
+| Writing (Write/Edit) outside the current project, the scratchpad and Claude Code's memory; a worktree of the same repository counts as the project | CONFIRM |
 | Code passed to a shell as a string (`bash -c "…"`, `sh -c '…'`, `eval …`, `ssh host "…"`): analyzed with the same rules, same outcome | as the command it contains |
 
 On that last row: the first token of a string passed to a shell is in command
@@ -163,7 +174,17 @@ nobody knows where it leads, and it stays blocked.
 The last row is rule 5 made enforceable: the project is the git root of the
 working directory; everything outside it (home directory, other repos, `/opt`)
 requires a confirmation. The session's scratchpad and Claude Code's memory
-(`~/.claude/projects`) are legitimate workspaces and do not require it.
+(`~/.claude/projects`) are legitimate workspaces and do not require it. Nor
+does a worktree of the project's own repository: a project that works through
+`git worktree add ../x` has its branches checked out beside it, and replaying
+three weeks of sessions on 2026-12-01 most of the 1,136 confirmations of this
+row were edits there. The repository must list the worktree: a `.git` file
+dropped in a folder to point at the project is not enough.
+
+What a quoted argument of `grep` contains is text: `grep -nE 'curl|sudo|rm -rf /' demo.sh`
+runs grep and nothing else, and the `|` of the pattern no longer puts `sudo`
+and `rm` in command position. Only for grep in command position and only
+where the line can be read whole; a `$(…)` inside double quotes still runs.
 
 On heredocs: one that writes to a file (`cat > README.md <<EOF`,
 `git commit -F - <<EOF`) contains data, and the hook does not read it as

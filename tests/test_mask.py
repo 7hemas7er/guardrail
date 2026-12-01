@@ -20,6 +20,7 @@ ENV = dict(
     os.environ,
     GUARDRAIL_MASK_MAP=str(MAP),
     GUARDRAIL_CONFIG=str(ROOT / "tests" / "guardrail.test.json"),
+    GUARDRAIL_LOG=os.devnull,
 )
 ENV.pop("GUARDRAIL_DISABLE", None)
 

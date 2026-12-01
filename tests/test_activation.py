@@ -21,7 +21,7 @@ FORBIDDEN = {"tool_name": "Bash", "tool_input": {"command": 'rm -rf "$GUARDRAIL_
 
 
 def outcome(home: Path, cwd: Path, project: Path | None = None, mask_map: Path | None = None, tool: dict = FORBIDDEN) -> str:
-    env = dict(os.environ, HOME=str(home), GUARDRAIL_MASK_MAP=str(mask_map or home / "no-map.tsv"))
+    env = dict(os.environ, HOME=str(home), GUARDRAIL_MASK_MAP=str(mask_map or home / "no-map.tsv"), GUARDRAIL_LOG=os.devnull)
     for key in ("GUARDRAIL_CONFIG", "GUARDRAIL_DISABLE", "CLAUDE_PROJECT_DIR"):
         env.pop(key, None)
     if project:
@@ -46,6 +46,57 @@ def check(name: str, got: str, expected: str) -> int:
     ok = got == expected
     print(f"{'ok  ' if ok else 'FAIL'}  expected={expected:<5} got={got:<5}  {name}")
     return 0 if ok else 1
+
+
+def git(*args: str, cwd: Path) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main", *args],
+        cwd=cwd, check=True, capture_output=True, timeout=30,
+    )
+
+
+def worktrees(home: Path) -> int:
+    """A worktree of the project's own repository is the project (log review 2026-12-01):
+    Write there asks nothing, rm -rf there asks nothing. Another repository, or a folder
+    that only claims to be a worktree with a `.git` file, still asks.
+
+    The repositories sit under tests/, not in the fake home: that one is in /tmp, where
+    writing and deleting ask nothing anyway, and the cases would prove nothing."""
+    with tempfile.TemporaryDirectory(prefix=".wt-", dir=ROOT / "tests") as tmp:
+        return _worktrees(home, Path(tmp))
+
+
+def _worktrees(home: Path, base: Path) -> int:
+    failures = 0
+    main_tree = base / "repos" / "app"
+    main_tree.mkdir(parents=True)
+    git("init", "-q", cwd=main_tree)
+    git("commit", "-q", "--allow-empty", "-m", "init", cwd=main_tree)
+    (main_tree / ".guardrail.json").write_text("{}", encoding="utf-8")
+    sibling = base / "app-wt" / "fix"
+    git("worktree", "add", "-q", "-b", "fix", str(sibling), cwd=main_tree)
+    other = base / "repos" / "other"
+    other.mkdir(parents=True)
+    git("init", "-q", cwd=other)
+    # A folder whose .git file points into the project's repository without being listed there.
+    claim = base / "repos" / "claims-to-be-app"
+    claim.mkdir(parents=True)
+    (claim / ".git").write_text(f"gitdir: {main_tree / '.git' / 'worktrees' / 'fix'}\n", encoding="utf-8")
+
+    def write(path: Path) -> dict:
+        return {"tool_name": "Write", "tool_input": {"file_path": str(path), "content": "x"}}
+
+    def bash(cmd: str) -> dict:
+        return {"tool_name": "Bash", "tool_input": {"command": cmd}}
+
+    failures += check("worktree of the same repository: Write asks nothing", outcome(home, main_tree, tool=write(sibling / "src" / "a.py")), "allow")
+    failures += check("from the worktree back to the main tree: Write asks nothing", outcome(home, sibling, project=sibling, tool=write(main_tree / "b.py")), "allow")
+    failures += check("another repository: Write still asks", outcome(home, main_tree, tool=write(other / "c.py")), "ask")
+    failures += check("a .git file the repository does not list: Write still asks", outcome(home, main_tree, tool=write(claim / "d.py")), "ask")
+    failures += check("rm -rf in a worktree of the same repository: asks nothing", outcome(home, main_tree, tool=bash(f"rm -rf {sibling}/build")), "allow")
+    failures += check("rm -rf in another repository: asks", outcome(home, main_tree, tool=bash(f"rm -rf {other}/build")), "ask")
+    failures += check("rm -rf in a folder that only claims to be a worktree: asks", outcome(home, main_tree, tool=bash(f"rm -rf {claim}/build")), "ask")
+    return failures
 
 
 def main() -> int:
@@ -162,6 +213,8 @@ def main() -> int:
         (linked_null / ".git").mkdir(parents=True)
         (linked_null / ".guardrail.json").symlink_to("/dev/null")
         failures += check("link to /dev/null in place of the .guardrail.json: stays on", outcome(home, linked_null), "deny")
+
+        failures += worktrees(home)
 
         (base / "mask.tsv").write_text("warehouse\tsite1\n", encoding="utf-8")
         od = {"tool_name": "Bash", "tool_input": {"command": "od -c note.txt"}}
