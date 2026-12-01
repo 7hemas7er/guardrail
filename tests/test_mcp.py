@@ -29,6 +29,7 @@ def outcome(tool_input: dict) -> tuple[str, str]:
         os.environ,
         GUARDRAIL_CONFIG=str(ROOT / "tests" / "guardrail.test.json"),
         GUARDRAIL_MASK_MAP=str(ROOT / "tests" / "no-map.tsv"),
+        GUARDRAIL_LOG=os.devnull,
     )
     env.pop("GUARDRAIL_DISABLE", None)
     payload = {"tool_name": "mcp__internal-api__resources", "tool_input": tool_input, "cwd": str(ROOT), "session_id": "test"}
@@ -50,7 +51,7 @@ CASES = [
 def raw_outcome(text: str) -> tuple[str, int]:
     """Like outcome(), but with the input already serialized: json.dumps cannot take the
     depth needed to make the hook's parser give up."""
-    env = dict(os.environ, GUARDRAIL_CONFIG=str(ROOT / "tests" / "guardrail.test.json"))
+    env = dict(os.environ, GUARDRAIL_CONFIG=str(ROOT / "tests" / "guardrail.test.json"), GUARDRAIL_LOG=os.devnull)
     env.pop("GUARDRAIL_DISABLE", None)
     proc = subprocess.run([sys.executable, str(GUARD)], input=text, capture_output=True, text=True, env=env, check=False)
     out = proc.stdout.strip()

@@ -172,7 +172,8 @@ hook can cover are in [docs/masking.md](docs/masking.md).
 ## Log
 
 Every `deny` and `ask` goes to `~/.claude/guardrail.log.jsonl` with tool, cwd,
-session and reason. It shows what agents try to do, and helps fix false positives
+session, permission mode and reason. The mode matters: in `auto` a confirmation
+is answered by the agent, not by the user. It shows what agents try to do, and helps fix false positives
 with a better rule instead of `GUARDRAIL_DISABLE`. `/guardrail:log` summarizes it
 by rule and flags workaround attempts (same session, same action retried in a
 different form).

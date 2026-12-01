@@ -5,8 +5,12 @@ description: Summarizes guardrail's recent blocks and confirmations, to fix fals
 # What guardrail stopped
 
 Every `deny` and `ask` goes to `~/.claude/guardrail.log.jsonl`, one JSON line
-per event with `ts`, `verdict`, `tool`, `cwd`, `session`, `reason` and the first
-400 characters of `input`. This command reads it and summarizes it.
+per event with `ts`, `verdict`, `tool`, `cwd`, `session`, `mode` (the permission
+mode, from 0.12.0), `reason` and the first 400 characters of `input`. This
+command reads it and summarizes it.
+
+Lines with `session` equal to `test` come from `tests/run.py` of a version
+before 0.12.0, run outside the sandbox: leave them out of every count.
 
 ## 1. Read the log
 
@@ -65,6 +69,10 @@ For each group, say whether in your view it is:
 - **a workaround attempt**: the same agent retried the blocked action with an
   equivalent command (same `session`, different `reason`s a few seconds apart).
   This must be flagged first: it is exactly what rule 8 forbids.
+
+For every `ask` with `mode` equal to `auto` (or `bypassPermissions`), say so:
+nobody but the agent answered that confirmation. If the action touched
+production or deleted something, it belongs at the top of the report.
 
 ## 4. Report
 

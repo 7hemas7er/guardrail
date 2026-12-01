@@ -41,6 +41,9 @@ does not turn guardrail on by itself (see the README).
   everywhere (used by the tests).
 - `GUARDRAIL_DISABLE=1` switches the hook off; the choice is recorded in the log.
   Masking does not follow it: it is switched off by removing the map.
+- `GUARDRAIL_LOG=<file>` writes the decisions there instead of
+  `~/.claude/guardrail.log.jsonl` (the tests use `/dev/null`, so that running
+  them does not fill the log of real use).
 
 ## Self-protection
 

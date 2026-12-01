@@ -294,6 +294,72 @@ def project_root(cwd: str) -> Path | None:
     return current
 
 
+def git_root(path: Path) -> Path | None:
+    """The working tree `path` is in — it may not exist yet — or None."""
+    for candidate in [path, *path.parents]:
+        if os.path.lexists(candidate / ".git"):
+            return candidate
+    return None
+
+
+def repository_of(root: Path) -> Path | None:
+    """The repository the working tree `root` belongs to: the git directory all its
+    worktrees share. For the main one it is `<root>/.git`; for a linked one
+    (`git worktree add`) the `.git` *file* names its own directory under
+    `<repository>/worktrees/`, which names the shared one in `commondir`.
+
+    Both sides must agree: the repository lists the worktree in
+    `worktrees/<name>/gitdir`. A `.git` file somebody drops in a folder to point at
+    the project does not make that folder part of it. A submodule has a `.git`
+    file too, but no `commondir`: it is another repository.
+    """
+    marker = root / ".git"
+    try:
+        if marker.is_dir():
+            return marker.resolve()
+        first = marker.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+        if not first.startswith("gitdir:"):
+            return None
+        own = Path(first[len("gitdir:"):].strip())
+        own = own if own.is_absolute() else root / own
+        common = (own / "commondir").read_text(encoding="utf-8").strip()
+        listed = Path((own / "gitdir").read_text(encoding="utf-8").strip())
+        listed = listed if listed.is_absolute() else own / listed
+        if listed.resolve() != marker.resolve():
+            return None
+        return (own / common).resolve()
+    except (OSError, RuntimeError, IndexError, UnicodeDecodeError):
+        return None
+
+
+def same_repository(path: Path, root: Path | None) -> bool:
+    """Is `path` in a working tree of the same repository as the project `root`?
+
+    A project that works by `git worktree add ../x` has its branches checked out
+    next to it (`~/repos/atlas-fix`, `~/atlas-wt/review`): they are the project in
+    another folder, not "another repo" of rule 5. Replaying three weeks of
+    sessions of one machine on 2026-12-01, about 1,000 of 1,136 "write outside
+    the project" confirmations were edits in such a worktree.
+    """
+    if root is None or ".git" in path.parts:
+        return False  # hooks and config of the repository are not a worktree's files
+    other = git_root(path)
+    if other is None:
+        return False
+    try:
+        home, real_other, real_root = Path.home().resolve(), other.resolve(), root.resolve()
+    except (OSError, RuntimeError):
+        return False
+    # A worktree is a folder of its own: never the home or what contains it, never
+    # what contains the project. A `.git` file and two files in `.git/worktrees/`
+    # are enough to declare one (review of 2026-12-01): declared around the home,
+    # it would make the whole home the project.
+    if is_inside(home, real_other) or is_inside(real_root, real_other):
+        return False
+    here = repository_of(root)
+    return here is not None and here == repository_of(other)
+
+
 # ---------------------------------------------------------------------------
 # Decisions
 # ---------------------------------------------------------------------------
@@ -366,12 +432,18 @@ FIND_DELETE = re.compile(
 # them retried by the agent with the literal path — same effect, one wasted turn.
 TEMP_ROOT = r"(?:\$\{TMPDIR(?::-/(?:var/)?tmp)?\}|\$TMPDIR|/tmp|/var/tmp)"
 TEMP_TARGET = re.compile(TEMP_ROOT + r"/(?P<first>[\w][\w.@+=,-]*\*?)(?:/|$)")
-TEMP_ASSIGNMENT = re.compile(r"(?:^|[;&|(\n]\s*)(?P<name>[A-Za-z_]\w*)=(?P<value>[\"']?" + TEMP_ROOT + r"/[^\s;&|()]*)")
+# Only an assignment that stands alone, followed by a separator: `S=$TMPDIR/x rm -rf $S`
+# sets S for rm's environment, while `$S` was expanded before, with the old value
+# (review of 2026-12-01). No backslash in the value: `\.\.` is `..` to the shell.
+ALONE = r"(?=[ \t]*(?:[;&|)\n]|$))"
+TEMP_ASSIGNMENT = re.compile(
+    r"(?:^|[;&|(\n]\s*)(?P<name>[A-Za-z_]\w*)=(?P<value>(?P<q>[\"']?)" + TEMP_ROOT + r"/[^\s;&|()\"'\\]*(?P=q))" + ALONE
+)
 # Everything that gives a variable a value: `X=`, `X+=`, `for X in`, `read X`,
 # `printf -v X`, `declare/typeset/local/export/readonly/mapfile/readarray X`,
 # `getopts … X`, `unset X`.
 ANY_ASSIGNMENT = re.compile(
-    r"(?:^|[;&|({\n]\s*|\s)(?P<name>[A-Za-z_]\w*)\+?="
+    r"(?:^|[;&|({\n]\s*|\s)(?P<name>[A-Za-z_]\w*)(?:\[[^\]]*\])?\+?="  # `T[0]=` sets T too
     r"|\b(?:for|select)\s+(?P<loop>[A-Za-z_]\w*)\s+in\b"
     r"|\$\{(?P<param>[A-Za-z_]\w*):?=" # ${X:=default} assigns too
     r"|\bgetopts\s+\S+\s+(?P<opt>[A-Za-z_]\w*)\b"
@@ -381,8 +453,13 @@ ANY_ASSIGNMENT = re.compile(
 # variable only with `-v` (`printf -v NAME`, `printf -vNAME`): it enters when
 # its first word looks like an option, quotes allowed (`-'v'NAME`), and
 # builtin_names decides on the unquoted token.
+# A builtin is a word of its own: in `python3 w.py $W/local 4 2000` the `local` is
+# the tail of a path, and reading `4` as its variable made the whole command
+# opaque (2026-12-01: every scratchpad cleanup next to a folder called `local`,
+# `export` or `read` was denied). After `/`, `.`, `-`, `$`, `=` or a letter it is
+# part of another word.
 NAMING_BUILTIN = re.compile(
-    r"\b(?P<builtin>read|unset|declare|typeset|local|export|readonly|mapfile|readarray|printf(?=\s+[\"'\\]*-))\s+(?P<words>[^;&|\n()]*)"
+    r"(?<![\w/.$=-])(?P<builtin>read|unset|declare|typeset|local|export|readonly|mapfile|readarray|printf(?=\s+[\"'\\]*-))\s+(?P<words>[^;&|\n()]*)"
 )
 # Options that consume the next word (`read -p "Name: " X`, `mapfile -d '' X`):
 # that word is not a name.
@@ -400,6 +477,30 @@ REDIRECTION = re.compile(r"\d*(?:<<<|<>|>>|<|>)(?P<rest>.*)")
 # `eval` and `source` give variables values the text does not show: with them in
 # the command nothing is exempt.
 OPAQUE_SHELL = re.compile(r"(?:^|[;&|({\s])(?:eval|source|\.)\s")
+# Whatever lets later text run before earlier text, or text that is not on the
+# line: loops, functions, traps. With one of them in the command the order of the
+# words says nothing about the order of execution.
+BACKWARD_FLOW = re.compile(r"(?:^|[;&|({\s])(?:for|while|until|select|function|trap|coproc)\s|\(\)")
+# `F=$S/final`: a variable built on another one, with a literal suffix or none.
+# An opening quote must close right after the value: in `F="$S/a b"` the value
+# goes on past the space, and what is read here would not be what rm receives.
+DERIVED_ASSIGNMENT = re.compile(
+    r"(?:^|[;&|(\n]\s*)(?P<name>[A-Za-z_]\w*)=(?P<quote>[\"']?)\$\{?(?P<base>[A-Za-z_]\w*)\}?"
+    r"(?P<rest>/[^\s;&|()\"'\\]*)?(?P=quote)" + ALONE
+)
+# `T=$(mktemp -d)`: a folder (or a file) the command has just created for itself.
+# Arguments without expansions only: `mktemp -d "$X/…"` is somewhere else.
+MKTEMP_ASSIGNMENT = re.compile(
+    r"(?:^|[;&|(\n]\s*)(?P<name>[A-Za-z_]\w*)=(?P<quote>\"?)\$\(\s*mktemp(?:\s+[^\s;&|()$`<>\"'\\]+)*\s*\)(?P=quote)" + ALONE
+)
+# `for n in 1 2; do`: a loop over words written on the line. Plain words only:
+# no path, no `..`, no expansion, no glob. The blank between words is required:
+# with `[ \t]*` a long word could be split in every possible way (the replay of
+# 2026-12-01 hung on a `for f in` over forty controller names).
+LITERAL_LOOP = re.compile(
+    r"(?:^|[;&|({\n]\s*)for\s+(?P<name>[A-Za-z_]\w*)\s+in\s+"
+    r"(?P<words>\w[\w.@+=,-]*(?:[ \t]+\w[\w.@+=,-]*)*)[ \t]*(?:;|\n)\s*do\b"
+)
 
 
 OPAQUE_SENTINEL = "*"
@@ -479,44 +580,101 @@ def builtin_names(builtin: str, words: str, seen) -> None:
             return
 
 
-def tmpdir_tampered(cmd: str) -> bool:
-    """The command gives TMPDIR a value of its own (`TMPDIR=/ rm -rf $TMPDIR/home`,
-    `export TMPDIR`, `read TMPDIR`, `unset TMPDIR`, or anything through `eval`):
-    then `$TMPDIR` is whatever it says, and nothing under it is exempt."""
-    names = assigned_names(cmd)
-    return "TMPDIR" in names or OPAQUE_SENTINEL in names or OPAQUE_SHELL.search(cmd) is not None
+class TempNames:
+    """What a command says, on its own line, about the temporary paths it deletes.
+
+    `aliases`: the variables it sets, once, to a temporary path with a literal
+    suffix — directly (`S=$TMPDIR/snap`) or through another such variable
+    (`F=$S/final`). Each one with where the chain starts and whether it hangs
+    from `$TMPDIR` or from a literal root (`/tmp/claude-1000/…`).
+    `made`: the variables it sets, once, to `$(mktemp …)`.
+    `loops`: the `for` variables that range over plain words written on the line
+    (`for n in 1 2`), with one of those words.
+    A variable assigned twice, or to anything else, stays opaque.
+
+    `eval` and `source` give variables values the text does not show. Until
+    2026-12-01 one of them anywhere made everything opaque, and a project whose
+    commands start or end with `source env.sh` had every scratchpad cleanup
+    denied (53 in three weeks of one project). They now count by position, where
+    position means order of execution — a command without loops, functions or
+    traps: what comes *after* the rm cannot change what it deletes, and a variable
+    set to a literal path *after* the source holds that path. `$TMPDIR` itself is
+    never set on the line, so a source anywhere before the rm still taints it.
+    """
+
+    def __init__(self, cmd: str) -> None:
+        counts = assigned_names(cmd)
+        self.hard = "TMPDIR" in counts or OPAQUE_SENTINEL in counts
+        self.opaque = [m.start() for m in OPAQUE_SHELL.finditer(cmd)]
+        self.unordered = bool(self.opaque) and BACKWARD_FLOW.search(cmd) is not None
+        self.aliases: dict[str, tuple[str, int, int, bool]] = {}
+        self.made: dict[str, int] = {}
+        self.loops: dict[str, str] = {}
+        if self.hard:
+            return
+        found = [(m.start(), "direct", m) for m in TEMP_ASSIGNMENT.finditer(cmd)]
+        found += [(m.start(), "derived", m) for m in DERIVED_ASSIGNMENT.finditer(cmd)]
+        for start, kind, m in sorted(found, key=lambda item: item[0]):
+            name = m.group("name")
+            if counts.get(name) != 1 or name in self.aliases:
+                continue
+            if kind == "direct":
+                value = m.group("value").strip("\"'")
+                if TEMP_TARGET.match(value):
+                    self.aliases[name] = (value, start, start, value.startswith("$"))
+            elif m.group("base") in self.aliases:
+                value, origin, _, from_tmpdir = self.aliases[m.group("base")]
+                self.aliases[name] = (value + (m.group("rest") or ""), origin, start, from_tmpdir)
+        for m in MKTEMP_ASSIGNMENT.finditer(cmd):
+            if counts.get(m.group("name")) == 1:
+                self.made[m.group("name")] = m.start()
+        for m in LITERAL_LOOP.finditer(cmd):
+            name = m.group("name")
+            if counts.get(name) == 1 and name not in self.aliases and name not in self.made:
+                self.loops[name] = m.group("words").split()[0]
+
+    def _tainted(self, since: int, at: int) -> bool:
+        """Did an eval or a source run between `since` and `at`?"""
+        if not self.opaque:
+            return False
+        return self.unordered or any(since < p < at for p in self.opaque)
+
+    def tmpdir_ok(self, at: int) -> bool:
+        """Is `$TMPDIR` still the harness's at position `at`?"""
+        return not self.hard and not self._tainted(-1, at)
+
+    def aliases_at(self, at: int) -> dict[str, str]:
+        """The aliases already set at position `at`, and whose value can be trusted there."""
+        return {
+            name: value
+            for name, (value, origin, defined, from_tmpdir) in self.aliases.items()
+            if defined < at and not self._tainted(-1 if from_tmpdir else origin, at)
+        }
+
+    def made_at(self, at: int) -> set[str]:
+        return {name for name, origin in self.made.items() if origin < at and not self._tainted(origin, at)}
 
 
-def temp_aliases(cmd: str) -> dict[str, str]:
-    """Variables the command itself sets, once, to a temporary path with a literal
-    suffix: in `S=$TMPDIR/snap && rm -rf $S` the target of rm is `$TMPDIR/snap`.
-    A variable assigned twice, or to something not literal (`$(mktemp -d)`), stays
-    opaque."""
-    counts = assigned_names(cmd)
-    aliases: dict[str, str] = {}
-    if OPAQUE_SENTINEL in counts:
-        return aliases
-    for m in TEMP_ASSIGNMENT.finditer(cmd):
-        name, value = m.group("name"), m.group("value").strip("\"'")
-        if counts.get(name) == 1 and TEMP_TARGET.match(value):
-            aliases[name] = value
-    return aliases
-
-
-def temp_target(arg: str, aliases: dict[str, str]) -> str | None:
+def temp_target(arg: str, aliases: dict[str, str], tmpdir_ok: bool = True, loops: dict[str, str] | None = None) -> str | None:
     """The temporary path `arg` names, or None if it is not one. Resolves a leading
-    `$VAR`/`${VAR}` through `aliases`. Refuses a `..` component (`$TMPDIR/x/../../etc`
-    leaves the folder) and the names that, with TMPDIR empty, would land on a real
-    top-level directory (`$TMPDIR/snap` → `/snap`)."""
+    `$VAR`/`${VAR}` through `aliases`, and a literal loop variable (`$S/tree$n` under
+    `for n in 1 2`) through one of its words: none of them can leave the folder.
+    Refuses a `..` component (`$TMPDIR/x/../../etc` leaves the folder) and the names
+    that, with TMPDIR empty, would land on a real top-level directory
+    (`$TMPDIR/snap` → `/snap`)."""
     bare = arg.replace("\"", "").replace("'", "")
     m = re.match(r"\$\{?([A-Za-z_]\w*)\}?(?P<rest>/.*)?$", bare)
     if m and m.group(1) in aliases:
         bare = aliases[m.group(1)] + (m.group("rest") or "")
+    for name, word in (loops or {}).items():
+        bare = re.sub(r"\$\{" + name + r"\}|\$" + name + r"(?!\w)", word, bare)
     found = TEMP_TARGET.match(bare)
     if not found or ".." in bare.split("/"):
         return None
+    if bare.startswith("$") and not tmpdir_ok:
+        return None
     # After the root, literal only: `$TMPDIR/a/$X` with X=`..` leaves the folder.
-    if re.search(r"[$`{}\[\]?*]", bare[found.end("first"):]):
+    if re.search(r"[$`{}\[\]?*\\]", bare[found.end("first"):]):
         return None
     first = found.group("first").rstrip("*")
     if first and bare.startswith("$") and os.path.lexists("/" + first):
@@ -524,15 +682,93 @@ def temp_target(arg: str, aliases: dict[str, str]) -> str | None:
     return bare
 
 
-def check_rm(cmd: str) -> None:
-    tampered = tmpdir_tampered(cmd)
-    aliases = {} if tampered else temp_aliases(cmd)
+def find_in_temp_only(cmd: str, start: int, aliases: dict[str, str], tmpdir_ok: bool, loops: dict[str, str]) -> bool:
+    """The `find` at `start` deletes with `-delete` only, and every one of its start
+    points is a temporary path. A second root (`find $TMPDIR/x ~ -delete`) or an
+    `-exec` other than `rm` on the found files (`-exec rm -rf ~ \\;` acts on whatever
+    it names) leaves the folder (review of 2026-12-01)."""
+    end = start
+    while end < len(cmd) and (cmd[end] not in ";&|\n" or (cmd[end] == ";" and cmd[end - 1] == "\\")):
+        end += 1
+    segment = cmd[start:end]
+    try:
+        tokens = shlex.split(segment, posix=False)
+    except ValueError:
+        return False
+    if "find" not in tokens:
+        return False
+    # `-exec rm -rf {} +` deletes what find found, and nothing else: allowed. Any other
+    # command, or rm with an operand of its own, is judged as before.
+    for i, token in enumerate(tokens):
+        if token in ("-exec", "-execdir", "-ok", "-okdir"):
+            action = []
+            for word in tokens[i + 1:]:
+                if word in (";", "\\;", "+", "';'", '";"'):
+                    break
+                action.append(word)
+            if not action or action[0] != "rm" or any(w != "{}" and not w.startswith("-") for w in action[1:]):
+                return False
+    # Following links (`-L`, `-H`, `-follow`) leads out of the folder; `-fprint`,
+    # `-fprintf`, `-fls` write (and truncate) the file they name.
+    if any(t in ("-L", "-H", "-follow", "-fprint", "-fprint0", "-fprintf", "-fls") for t in tokens):
+        return False
+    roots = []
+    for token in tokens[tokens.index("find") + 1:]:
+        if token == "-P" or token.startswith("-O"):
+            continue
+        if token.startswith(("-", "(", "!", "\\(")):
+            break
+        roots.append(token)
+    return bool(roots) and all(temp_target(root, aliases, tmpdir_ok, loops) for root in roots)
+
+
+def made_by_mktemp(arg: str, made: set[str]) -> bool:
+    """`arg` is exactly a variable the command set to `$(mktemp …)`: `$T`, `"$T"`,
+    `${T}`. What it deletes is what it has just created; if mktemp failed the
+    variable is empty, and `rm -rf` of nothing or of `""` removes nothing. With a
+    suffix it is not the same: `$T/x` with T empty is `/x`. Until 2026-12-01 the
+    bare form was a block too: 28 of 98 `rm` blocks in three weeks of sessions on
+    another machine, all of them the cleanup of a folder made two commands before."""
+    m = re.fullmatch(r"""["']?\$\{?([A-Za-z_]\w*)\}?["']?""", arg)
+    return bool(m) and not arg.startswith("'") and m.group(1) in made
+
+
+def checked_payload_spans(text: str) -> list[tuple[int, int]]:
+    """Where, in `text`, the single-quoted strings passed to a shell stand: `ssh h '…'`,
+    `bash -c '…'`. `check_inline_shell` reads each of them as a command of its own,
+    with the variables it sets; read again from outside, the `T=$(mktemp -d)` at the
+    start of the string is not in command position, and `rm -rf $T'` picks up the
+    closing quote. 2026-11-13 and 2026-11-27: a folder made by mktemp and removed on
+    a Mac over ssh, denied three times. Single quotes only, and only the strings found
+    verbatim: there the text the shell receives is exactly what is between them."""
+    spans: list[tuple[int, int]] = []
+    for payload in inline_shell_payloads(text):
+        quoted = "'" + payload + "'"
+        start = text.find(quoted)
+        while start >= 0:
+            spans.append((start, start + len(quoted)))
+            start = text.find(quoted, start + 1)
+    return spans
+
+
+def check_rm(cmd: str, checked: list[tuple[int, int]] | None = None) -> None:
+    """`checked`: spans already judged as commands of their own (see checked_payload_spans)."""
+    names = TempNames(cmd)
     for match in RM_ANY.finditer(cmd):
+        if any(a < match.start("args") < b for a, b in checked or []):
+            continue
         args = match.group("args")
         recursive = RM_RECURSIVE_FLAG.search(" " + args) is not None
         variable_only: str | None = None
+        at = match.start("args")
+        aliases, tmpdir_ok, made = names.aliases_at(at), names.tmpdir_ok(at), names.made_at(at)
         for arg in args.split():
-            if arg.startswith("-") or (not tampered and temp_target(arg, aliases)) or not DANGEROUS_RM_TARGET.match(arg):
+            if (
+                arg.startswith("-")
+                or temp_target(arg, aliases, tmpdir_ok, names.loops)
+                or made_by_mktemp(arg, made)
+                or not DANGEROUS_RM_TARGET.match(arg)
+            ):
                 continue
             # A non-recursive rm on a variable has a limited reach: confirmation,
             # not block. Everything else (recursive, home, roots, globs) is a block.
@@ -552,13 +788,126 @@ def check_rm(cmd: str) -> None:
                 "show it, and use the literal one. Confirm?"
             )
     for match in FIND_DELETE.finditer(cmd):
+        if any(a < match.end() - 1 < b for a, b in checked or []):
+            continue
         root = match.group("root") or "."
+        at = match.start("root") if match.group("root") else match.start()
+        # Below temporary paths the predicate selects among the session's own files.
+        if root != "." and find_in_temp_only(cmd, cmd.index("find", match.start()), names.aliases_at(at), names.tmpdir_ok(at), names.loops):
+            continue
         if root != "." and DANGEROUS_RM_TARGET.match(root):
             deny(f"find … -delete / -exec rm starting from {root!r}: recursive deletion on an unsafe target.")
         ask(
             f"find … -delete / -exec rm starting from {root!r}: deletes everything the predicate selects. "
             "First the same find without -delete, shown to the user. Confirm?"
         )
+
+
+CHANGE_DIRECTORY = re.compile(
+    r"(?:^|[;&|({\n]\s*)(?:cd|pushd)\s+(?:--\s+)?(?P<dir>\"[^\"]*\"|'[^']*'|[^\s;&|()]+)"
+)
+# Where a `cd "$S"` leads when S hangs from `$TMPDIR`: the value is not on the
+# line, but it is a temporary folder, and that is all the caller asks.
+SOME_TEMP_FOLDER = "/tmp/_"
+
+
+def directory_at(cmd: str, at: int, cwd: str, aliases: dict[str, str]) -> str | None:
+    """The working directory at position `at`: `cwd`, moved by the `cd`s written
+    before it. None when one of them goes somewhere the line does not say
+    (`cd "$DIR"`, `cd -`): then nobody knows what a relative path means. A `cd`
+    inside parentheses that have closed by then moved a subshell, not this one."""
+    where: str | None = cwd
+    for m in CHANGE_DIRECTORY.finditer(cmd):
+        if m.end() > at:
+            break
+        depth = 0
+        for c in cmd[m.end():at]:
+            depth += (c == "(") - (c == ")")
+            if depth < 0:
+                break
+        if depth < 0:
+            continue
+        raw = m.group("dir")
+        target = raw.strip("\"'")
+        variable = re.match(r"\$\{?([A-Za-z_]\w*)\}?(?P<rest>/.*)?$", target)
+        if not raw.startswith("'") and variable:
+            base = aliases.get(variable.group(1)) or (str(Path.home()) if variable.group(1) == "HOME" else None)
+            if base is None:
+                where = None
+                continue
+            target = (SOME_TEMP_FOLDER if base.startswith("$") else base) + (variable.group("rest") or "")
+        elif target == "~" or target.startswith("~/"):
+            target = os.path.expanduser(target)
+        if target == "-" or re.search(r"[$`*?\[\]{}~]", target):
+            where = None
+        elif os.path.isabs(target):
+            where = target
+        elif where is not None:
+            where = os.path.join(where, target)
+    return where
+
+
+def check_rm_outside_project(cmd: str, cwd: str, depth: int = 0) -> None:
+    """Rule 5 for deletions: a recursive `rm` on a literal path outside the project.
+
+    `check_rm` stops the targets nobody can read (`$X`, `~`, a root, a glob);
+    a path written out in full passed whatever it named. Until 2026-12-01
+    `rm -rf /home/user/Documents`, `rm -rf ../other-repo/storage` and
+    `rm -rf /opt/app/data` asked nothing, while `Write` to the same places
+    asked for a confirmation: of the two, the deletion is the one that cannot
+    be undone. Seen in real use as `ssh host 'rm -rf /home/…/other-repo/models/…'`
+    from a session of another project, and 21 times in three weeks of sessions
+    on a machine without guardrail.
+
+    Inside the project, in a worktree of the same repository and in the
+    temporary folders nothing changes. A relative path is read from where the
+    `cd`s on the line lead; if they lead somewhere unknown it is left alone, as
+    before.
+
+    Called once, on the whole command and last among the rules: it goes down
+    into the strings passed to a shell by itself. Raised from inside one of them
+    (`ssh host 'rm -rf /opt/x'; git push --force`), the confirmation would have
+    answered before the rules that block the rest of the line had been read.
+    """
+    for payload in inline_shell_payloads(cmd) if depth < MAX_DEPTH else []:
+        try:
+            check_rm_outside_project(shell_text(payload), cwd, depth + 1)
+        except Decision as found:
+            raise Decision(
+                found.verdict,
+                f"inside a string passed to a shell ({payload[:70]!r}): {found.reason}",
+            ) from None
+    roots = [project_root(cwd)] if cwd else []
+    session = os.environ.get("CLAUDE_PROJECT_DIR", "")
+    if session:
+        roots.append(project_root(session))
+    roots = [root for root in roots if root is not None]
+    if not roots:
+        return
+    names = TempNames(cmd)
+    for match in RM_ANY.finditer(cmd):
+        args = match.group("args")
+        if RM_RECURSIVE_FLAG.search(" " + args) is None:
+            continue
+        where = directory_at(cmd, match.start("args"), cwd, names.aliases_at(match.start("args")))
+        for arg in REDIRECT.sub(" ", args).split():
+            raw = arg.strip("\"'")
+            if not raw or arg.startswith("-") or re.search(r"[$`<>~]", raw):
+                continue
+            if not os.path.isabs(raw):
+                if where is None:
+                    continue
+                raw = os.path.join(where, raw)
+            path = Path(os.path.normpath(raw))
+            if any(is_inside(path, base) for base in roots + temp_roots()):
+                continue
+            if any(same_repository(path, root) for root in roots):
+                continue
+            ask(
+                f"recursive rm outside the project ({arg}; project: {roots[0]}). The home, other repos and "
+                "the system directories are touched only on explicit request: list what is in there, show "
+                "it, and let the user decide. Confirm? (guardrail: RULES-CORE.md 5)"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -574,11 +923,18 @@ def check_rm(cmd: str) -> None:
 # the start, `/`, a space, a quote, `=`, a shell separator; never a letter, `$`,
 # `]`, `)` or `.`: in `containers[0].env[?name=='X']` (a JMESPath query of `az`,
 # 2026-10-27 and 2026-11-08) `.env` is a field, not a file.
+# A glob can stand in the chain: `.env.*.example` names templates only, and is one
+# (2026-11-22: `grep -n REDIS_HOST .env.example .env.*.example` denied twice).
+# `.env*` and `.env.*` stay secrets: the chain does not end in a template suffix.
+# Two identifiers are not key files: `Object.keys(x)` and `page.keyboard.press(…)`,
+# where `.key` is the start of a name. Only those: `server.key2`, `deploy.keys`,
+# `prod.keystore` stay secrets (review of 2026-12-01). 2026-11-09: a node script asked
+# seven times as a "write to the secret file Object.key".
 SECRET_FILE = re.compile(
-    r"(?:[\w./~-]*/)?(?:(?<![^\s\"'=/(;&|{,<>:])\.env(?:rc)?(?:\.[\w-]+)*(?![A-Za-z0-9])|\.secrets|\.netrc|\.pgpass|\.my\.cnf|\.htpasswd"
+    r"(?:[\w./~-]*/)?(?:(?<![^\s\"'=/(;&|{,<>:])\.env(?:rc)?(?:\.[\w*?-]+)*(?![A-Za-z0-9])|\.secrets|\.netrc|\.pgpass|\.my\.cnf|\.htpasswd"
     r"|\.claude\.json|\.credentials\.json|credentials\.json|\.git-credentials|\.npmrc|\.pypirc"
     r"|\.aws/credentials|\.docker/config\.json|\.kube/config|gh/hosts\.yml|\.gnupg/[^\s\"']+"
-    r"|[\w.-]+\.(?:pem|key|p12|pfx)|id_(?:rsa|ed25519|ecdsa|dsa))"
+    r"|[\w.-]+\.(?:pem|key|p12|pfx)(?!s\s*\(|board)|id_(?:rsa|ed25519|ecdsa|dsa))"
 )
 # Commands that print or transform the content of a file: the secret ends up
 # in the session transcript, which stays on disk.
@@ -901,8 +1257,13 @@ def file_operands(segment: str) -> list[str]:
 
 
 def check_secret_reads(text: str) -> None:
-    """Blocks `cat .env` and the like: permissions.deny covers the Read tool, not the shell."""
-    for segment in shell_segments(text):
+    """Blocks `cat .env` and the like: permissions.deny covers the Read tool, not the shell.
+
+    The script of a sed is kept whole first: cut at its parentheses,
+    `sed -i 's/mint(a, HEALERS.key, 0.0)/mint(a, HEALERS.key)/' tests/test_baths.py`
+    left `HEALERS.key` among the operands, and the edit of a test was denied as the
+    read of a private key (2026-11-24 and 2026-11-28)."""
+    for segment in shell_segments(quiet_quoted_arguments(text, SCRIPT_COMMANDS)):
         found = secret_names(file_operands(segment))
         written = secret_names(redirect_targets(segment))
         if not found and not written:
@@ -1403,6 +1764,57 @@ def strip_commit_messages(text: str) -> str:
     for a, b in sorted(spans, reverse=True):
         text = text[:a] + "MESSAGE" + text[b:]
     return text
+
+
+# Commands for which a quoted argument is text and nothing else: grep runs
+# nothing and opens no file its pattern names.
+INERT_PATTERN_COMMANDS = frozenset({"grep", "egrep", "fgrep"})
+# For the names of the files a command reads, the script of sed is text too: it
+# is not a list of operands.
+SCRIPT_COMMANDS = frozenset({"sed"})
+LEADING_KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!", "{"})
+QUOTED_PUNCTUATION = frozenset(";&|()<>\n")
+
+
+def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_COMMANDS) -> str:
+    """`text` with the shell punctuation inside the quoted arguments of `commands`
+    turned into `_`, so that the rules that cut the line at every `;`, `|` or `)`
+    stop cutting through a pattern.
+
+    In `grep -nE 'curl|sudo|rm -rf /' demo.sh` nothing runs but grep, and yet the
+    `|` put `sudo` and `rm` in command position: a confirmation, and a block for
+    `'…|find .*-delete'` (2026-11-21, while auditing a demo script); in
+    `grep "a\\|cp .env" ci.yml` it was a write to a secret file, in
+    `grep "x|python3 scripts/check" .claude/skills/…/SKILL.md` a change to a skill.
+
+    Only where the scanner reads the whole line (see UNMODELED_QUOTING), only for
+    a command written plainly in command position, and never inside double
+    quotes that carry `$` or a backtick: the shell runs those. Same length as
+    `text`: the positions do not move.
+    """
+    segments = quoted_words(text)
+    if segments is None:
+        return text
+    chars = list(text)
+    for words in segments:
+        texts = ["".join(text[a:b] for _, a, b, _ in word) for word in words]
+        k = 0
+        while k < len(texts) and texts[k] in LEADING_KEYWORDS:
+            k += 1
+        command = without_prefixes(texts[k:])
+        if not command or command[0] not in commands:
+            continue
+        for word in words[len(texts) - len(command) + 1:]:
+            for kind, a, b, active in word:
+                if kind == "bare":
+                    for i in range(a + 1, b):
+                        if chars[i - 1] == "\\" and chars[i] in QUOTED_PUNCTUATION:
+                            chars[i] = "_"
+                elif not active:
+                    for i in range(a + 1, b - 1):
+                        if chars[i] in QUOTED_PUNCTUATION:
+                            chars[i] = "_"
+    return "".join(chars)
 
 
 def strip_interpreter_heredocs(text: str) -> str:
@@ -2113,13 +2525,17 @@ def inline_shell_payloads(text: str) -> list[str]:
                 index += 1
             if rest:
                 payloads.append(" ".join(rest))
-        # `ssh [options] host "…"`: the remote command is everything that follows the host.
+        # `ssh [options] host "…"`: the remote command is everything that follows the host,
+        # up to a redirection: in `ssh mac '…; rm -rf $T' 2>&1` the `2>&1` is local, and
+        # glued to the remote command it gave rm an operand `2` (2026-12-01).
         elif name == "ssh":
             host_seen = False
             rest = []
             while index < len(tokens) and tokens[index] not in SHELL_SEPARATORS:
                 piece = tokens[index]
                 index += 1
+                if host_seen and (set(piece) <= set("<>&") or (piece.isdigit() and index < len(tokens) and tokens[index][:1] in "<>")):
+                    break
                 if not host_seen:
                     if piece in SSH_VALUE_FLAGS:
                         index += 1
@@ -2153,6 +2569,12 @@ def check_inline_shell(text: str, config: dict, cwd: str, depth: int) -> None:
             ) from None
 
 
+def shell_text(cmd: str) -> str:
+    """The text the built-in rules read: see `check_bash`, which builds it step by step."""
+    text = strip_inert_heredocs(strip_data_heredocs(re.sub(r"\\\n", " ", cmd)))
+    return quiet_quoted_arguments(backticks_to_substitutions(text))
+
+
 def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0) -> None:
     text = strip_data_heredocs(re.sub(r"\\\n", " ", cmd))
     check_code_in_heredocs(text, config, cwd, depth)
@@ -2160,7 +2582,7 @@ def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0) -> None:
     # to an interpreter: in there a path is quoted, not run. The built-in rules
     # lose them only if that code cannot reach the shell.
     project_text = strip_commit_messages(strip_interpreter_heredocs(text))
-    text = backticks_to_substitutions(strip_inert_heredocs(text))
+    text = quiet_quoted_arguments(backticks_to_substitutions(strip_inert_heredocs(text)))
 
     if depth == 0 and matches_any(config["allow_commands"], project_text):
         return
@@ -2169,7 +2591,9 @@ def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0) -> None:
         deny(f"command forbidden by the project configuration (.guardrail.json, rule {pattern!r}).")
 
     check_inline_shell(text, config, cwd, depth)
-    check_rm(text)
+    # What check_inline_shell has just judged is not judged again from outside;
+    # beyond MAX_DEPTH it judged nothing, and everything is read from here.
+    check_rm(text, checked_payload_spans(text) if depth < MAX_DEPTH else None)
     check_secret_reads(text)
     check_protected_writes(text, cwd)
 
@@ -2184,7 +2608,7 @@ def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0) -> None:
         deny("recursive chmod/chown on the home or on the root: makes the user's environment unusable.")
     if re.search(r"\b(curl|wget)\b[^|;]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", text):
         deny("curl|sh: running code downloaded on the fly. Download the file, read it, then run it.")
-    if re.search(r"\b(base64|openssl|echo|printf|xxd)\b[^|;]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", text):
+    if any(stdin_is_code(m.group("rest"), cwd) for m in BUILT_CODE_TO_SHELL.finditer(text)):
         deny("code decoded or built on the fly and passed to sh: unreadable for whoever checks. Write it to a file, then run it.")
 
     # The rules that follow are regexes on the text: they apply only if the program
@@ -2242,12 +2666,78 @@ def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0) -> None:
     if depth == 0:
         check_scripts(text, config, cwd)
 
+    # Rule 5 for deletions. Here, after every block: a confirmation raised earlier
+    # would answer for the whole command.
+    if depth == 0:
+        check_rm_outside_project(text, cwd)
+
     # Privileges: never silently
     if re.search(r"(?:^|[;&|(]\s*)sudo\b", text):
         ask("sudo: a privileged command. What does it do, and why does it need root? Confirm.")
 
     if (pattern := matches_any(config["ask_commands"], project_text)):
         ask(f"command that requires confirmation per the project configuration (rule {pattern!r}).")
+
+
+BUILT_CODE_TO_SHELL = re.compile(
+    r"\b(?:base64|openssl|echo|printf|xxd)\b[^|;]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b(?P<rest>[^|;&\n]*)"
+)
+
+
+SHELL_OPTIONS_WITH_ARGUMENT = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+
+
+def stdin_is_code(rest: str, cwd: str = "") -> bool:
+    """After `… | bash`, is what arrives on stdin the code bash runs?
+
+    Yes with no operand (`| bash`, `| bash -x`), with `-s` and with `-` (`| bash -s
+    arg`). No when the first operand is a script (`| bash leggi.sh`): the script is
+    the code, and it is read and scanned like any other; stdin is its data, as in
+    `printf 'ls -la www\n' | bash leggi.sh`, an sftp batch denied six times on
+    2026-11-25. With `-c` the code is the string, which check_inline_shell reads.
+    A line that cannot be read counts as code.
+
+    The script must be a file, not stdin under another name: `| bash /dev/stdin`,
+    `/dev/fd/0`, `/proc/self/fd/0`, a link that leads there, or a path the line
+    does not spell out (`| bash $S`, `| bash <(…)`) all count as code (automated
+    security review, 2026-12-01). A literal path elsewhere is either a file,
+    which check_scripts reads, or nothing, and then bash runs nothing."""
+    try:
+        words = shlex.split(rest)
+    except ValueError:
+        return True
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+            continue
+        if word == "-" or word == "--":
+            return True
+        if word in SHELL_OPTIONS_WITH_ARGUMENT:
+            skip = True  # `-o pipefail`, `+O extglob`, `--rcfile x`: the next word is not the script
+            continue
+        if word.startswith(("-", "+")):
+            if not word.startswith("--") and "s" in word[1:]:
+                return True
+            if not word.startswith("--") and "c" in word[1:]:
+                return False
+            continue
+        return not literal_script_path(word, cwd)
+    return True
+
+
+def literal_script_path(word: str, cwd: str) -> bool:
+    """`word` names a script file by a literal path that does not lead to a device or
+    to a process's descriptors."""
+    if re.search(r"[$`<>(){}*?\[\]]", word):
+        return False
+    path = os.path.expanduser(word)
+    if not os.path.isabs(path):
+        path = os.path.join(cwd or os.getcwd(), path)
+    for candidate in (os.path.normpath(path), os.path.realpath(path)):
+        if candidate == "/dev" or candidate.startswith(("/dev/", "/proc/")):
+            return False
+    return True
 
 
 RSYNC = re.compile(r"(?:[\w./~-]*/)?rsync")
@@ -2620,6 +3110,22 @@ def check_mcp(tool_name: str, tool_input: dict, config: dict) -> None:
                 "unclosed literal or a statement that cannot be classified (CALL, DO, COPY…), and there the "
                 "boundary between code and data cannot be read with certainty"
             )
+            # The function says it better than the list of reasons that do not apply:
+            # 2026-12-01, `SELECT pg_cancel_backend(1137978)` on production was told to
+            # remove comments and dollar-quotes it did not have.
+            skeleton, reliable = normalized_sql(sql)
+            unsafe = SQL_UNSAFE_FUNC.search(skeleton) if reliable else None
+            if unsafe:
+                why = (
+                    f"it calls {unsafe.group(1)}(), which inside a SELECT acts on the server: it ends "
+                    "sessions, runs SQL elsewhere, touches files or advances sequences"
+                )
+            if is_prod and unsafe:
+                deny(
+                    f"query with a side effect on the MCP server {server!r}, which is PRODUCTION — {why}.\n"
+                    f"This would have been run:\n    {text}\n"
+                    "In production the agent only reads: an operator runs it. (guardrail: database.md)"
+                )
             if is_prod:
                 deny(
                     f"unclassifiable query on the MCP server {server!r}, which is PRODUCTION — {why}.\n"
@@ -2794,6 +3300,7 @@ def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0) -> None:
     """From the shell, the same writes as `check_write_guardrail`, and the removal of
     .guardrail.json; also inside `bash -c "…"` and in the launched scripts."""
     text = backticks_to_substitutions(strip_inert_heredocs(strip_data_heredocs(re.sub(r"\\\n", " ", cmd))))
+    text = quiet_quoted_arguments(text)
     check_protected_writes(text, cwd)
     if depth >= MAX_DEPTH:
         return
@@ -2841,7 +3348,7 @@ def check_write(tool_input: dict, cwd: str) -> None:
     for env_key in ("TMPDIR", "TMP", "TEMP"):
         if os.environ.get(env_key):
             allowed.append(Path(os.environ[env_key]))
-    if not any(is_inside(path, base) for base in allowed):
+    if not any(is_inside(path, base) for base in allowed) and not same_repository(path, root):
         ask(
             f"write outside the project ({raw}; project: {root}). The home, other repos and the "
             "system directories are touched only on explicit request. Confirm? (guardrail: RULES-CORE.md 5)"
@@ -2894,7 +3401,10 @@ def decide(payload: dict) -> None:
 
 def log_decision(payload: dict, verdict: str, reason: str) -> None:
     try:
-        log = Path.home() / ".claude" / "guardrail.log.jsonl"
+        # GUARDRAIL_LOG: for the tests, which must not write into the log of real use.
+        # On 2026-12-01 2,526 of its 3,660 lines on one machine, and all 4,112 on
+        # another, were `tests/run.py` run outside the sandbox.
+        log = Path(os.environ.get("GUARDRAIL_LOG") or Path.home() / ".claude" / "guardrail.log.jsonl")
         log.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -2902,6 +3412,9 @@ def log_decision(payload: dict, verdict: str, reason: str) -> None:
             "tool": payload.get("tool_name"),
             "cwd": payload.get("cwd"),
             "session": payload.get("session_id"),
+            # In auto mode a confirmation is answered by the agent, not by the user:
+            # without the mode the log cannot tell the two apart.
+            "mode": payload.get("permission_mode"),
             "reason": reason,
             "input": json.dumps(payload.get("tool_input"), ensure_ascii=False)[:400],
         }
