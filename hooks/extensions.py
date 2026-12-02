@@ -46,6 +46,8 @@ RUNNER_CALL_FLAGS = frozenset({"-c", "--call"})
 # The installers of skills, by the base name of the package.
 SKILLS_PACKAGES = frozenset({"skills", "add-skill", "openskills"})
 SKILLS_INSTALL = frozenset({"add", "install", "i", "a", "update", "upgrade"})
+# Installers whose first word is already the source: `npx add-skill <owner/repo>`.
+VERBLESS_INSTALLERS = frozenset({"add-skill"})
 CLAUDE_VALUE_FLAGS = frozenset({"--scope", "-s", "--settings", "--model", "--add-dir"})
 OPAQUE = re.compile(r"[$`*?{}]|\(\)")
 # `2>&1`, `>&2`, `2>&-`, and the `2>` that is left when the line is split at the `&`.
@@ -363,12 +365,18 @@ def _one_source(what: str, operands: list[str], cwd: str) -> Install:
 def _program_install(program: str, args: list[str], cwd: str, cwd_known: bool) -> Install | None:
     if program in SKILLS_PACKAGES:
         words = _positionals(args, frozenset({"--skill", "-s", "--agent", "-a"}))
+        if program in VERBLESS_INSTALLERS:
+            # `npx add-skill <source>`: no verb, every word is a possible source.
+            return _one_source("skill", words, cwd)
         at = _verb(words, SKILLS_INSTALL)
         if at is None:
             return None
         if words[at] in ("update", "upgrade"):
             return Install("skills update", " ".join(words[at + 1:]), why="an update replaces installed skills with whatever their sources serve now")
-        return _one_source("skill", words[at + 1:], cwd)
+        # A word before the verb is there only through an option of unknown arity, and
+        # may be what the installer takes as the source: an operand like the others
+        # (commit security review, 2026-12-02).
+        return _one_source("skill", words[:at] + words[at + 1:], cwd)
 
     if program in ("claude", "claude-code"):
         words = _positionals(args, CLAUDE_VALUE_FLAGS)
