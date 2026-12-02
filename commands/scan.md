@@ -28,7 +28,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/hooks/extensions.py" fingerprint <folder>
 Run `python3 "${CLAUDE_PLUGIN_ROOT}/hooks/extensions.py" inventory` and report
 the result as a table: user-level skills (`~/.claude/skills`) and installed
 plugins, each as approved, not approved, or without a fingerprint (too large,
-unreadable). Then list the entries of `allow_extensions` that match nothing
+unreadable, a file that is not a regular file, a loop of links). Then list the entries of `allow_extensions` that match nothing
 installed any more. Do not write anything in this mode.
 
 ## 1. With a name already installed: scan it where it is

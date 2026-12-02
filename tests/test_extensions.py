@@ -123,6 +123,35 @@ def main() -> int:
         elsewhere.mkdir()
         failures += check("applies where guardrail is off too", verdict(home, elsewhere, "npx skills add acme/skills")[0] == "deny")
 
+        # --- Push review 2026-12-01: never an error, never a hang ---------------
+        # An exception in the check reached "internal error, tool let through".
+        loop = skill(project / "vendor" / "loop")
+        (loop / "a").symlink_to("a")
+        fingerprint, why = extensions.tree_fingerprint(loop)
+        failures += check("fingerprint: a loop of links gives none, without raising", fingerprint is None and "cannot be read" in why)
+        got, reason = verdict(home, project, "npx skills add ./vendor/loop")
+        failures += check("a folder with a loop of links: denied, not let through", got == "deny" and "cannot be fingerprinted" in reason)
+        # Opening a FIFO waits for a writer: the hook would hang until its timeout.
+        pipe = skill(project / "vendor" / "pipe")
+        os.mkfifo(pipe / "fifo")
+        fingerprint, why = extensions.tree_fingerprint(pipe)
+        failures += check("fingerprint: a FIFO gives none, without opening it", fingerprint is None and "not a regular file" in why)
+        got, reason = verdict(home, project, "npx skills add ./vendor/pipe")
+        failures += check("a folder with a FIFO: denied in time", got == "deny" and "not a regular file" in reason)
+        if os.geteuid() != 0:  # root lists any folder
+            closed = skill(project / "vendor" / "closed")
+            (closed / "inner").mkdir()
+            (closed / "inner").chmod(0)
+            fingerprint, _ = extensions.tree_fingerprint(closed)
+            (closed / "inner").chmod(0o755)
+            failures += check("fingerprint: a subfolder that cannot be listed gives none", fingerprint is None)
+        # An option of the installer with a value could make the second word the source.
+        approve(home, local)
+        got, reason = verdict(home, project, "npx skills add --via ./vendor/helper https://github.com/acme/skills")
+        failures += check("an approved folder does not vouch for another operand", got == "deny" and "more than one operand" in reason)
+        failures += check("the approved folder alone, after a runner option with a value: passes",
+                          verdict(home, project, "npx --loglevel silent skills add ./vendor/helper")[0] == "allow")
+
         # --- A plugin through a marketplace on disk -----------------------------
         market = home / ".claude" / "plugins" / "marketplaces" / "shop"
         inside = skill(market / "plugins" / "tidy")
@@ -169,6 +198,14 @@ def main() -> int:
         skill(other_home / ".claude" / "skills" / "by-hand")
         out = hook("session-start.py", other_home, {"cwd": str(elsewhere), "session_id": "test"})
         failures += check("reported in a folder where guardrail is off too", "skill by-hand" in out)
+        # Push review 2026-12-01: one extension that cannot be read used to drop them all.
+        third_home = base / "third-home"
+        os.mkfifo(skill(third_home / ".claude" / "skills" / "broken") / "fifo")
+        (skill(third_home / ".claude" / "skills" / "looped") / "a").symlink_to("a")
+        skill(third_home / ".claude" / "skills" / "plain")
+        out = hook("session-start.py", third_home, {"cwd": str(elsewhere), "session_id": "test"})
+        failures += check("extensions without a fingerprint are reported, with the rest",
+                          "skill broken (no fingerprint)" in out and "skill looped (no fingerprint)" in out and "skill plain" in out)
 
     print(f"\nextensions: {'all green' if not failures else f'{failures} failures'}")
     return 1 if failures else 0

@@ -53,7 +53,11 @@ python3 hooks/extensions.py fingerprint <folder>  # the fingerprint, by hand
 
 Only `sha256` is read: the fingerprint of the folder (names, content and
 executable bit of every file; `.git` left out). A folder with a link that leaves
-it gets no fingerprint: what it would install is not all in the folder.
+it gets no fingerprint: what it would install is not all in the folder. Neither
+does one with a FIFO, a socket or a device, a loop of links, or a subfolder that
+cannot be listed: a folder that cannot be read whole is never approved. Nor is an
+install with more than one operand (`npx skills add ./ok <URL>`): an approved
+folder does not vouch for the words around it.
 The other fields are notes for whoever reads the file later.
 
 What the hook does with it, in every folder, active or not:
