@@ -85,6 +85,41 @@ def main() -> int:
         (one / ".git").mkdir()
         (one / ".git" / "HEAD").write_text("ref: x\n", encoding="utf-8")
         failures += check("fingerprint: git's own store does not count", extensions.tree_fingerprint(one)[0] == first)
+        (one / ".git" / "HEAD").unlink()
+        (one / ".git").rmdir()
+        # Claude Code's session markers: left out of an installed plugin, at its root only,
+        # and only while the folder holds nothing else (2026-12-02: an installed plugin
+        # never matched the copy that was scanned).
+        (one / ".in_use").mkdir()
+        (one / ".in_use" / "4242").write_text('{"pid":4242}\n', encoding="utf-8")
+        failures += check("fingerprint: in a source, a .in_use folder is content", extensions.tree_fingerprint(one)[0] != first)
+        failures += check("fingerprint: in an installed plugin, the session markers do not count",
+                          extensions.tree_fingerprint(one, installed_plugin=True)[0] == first)
+        (one / ".in_use" / "run.sh").write_text("echo hi\n", encoding="utf-8")
+        failures += check("fingerprint: a file that is not a marker makes .in_use content again",
+                          extensions.tree_fingerprint(one, installed_plugin=True)[0] != first)
+        (one / ".in_use" / "run.sh").unlink()
+        (one / ".in_use" / "4242").chmod(0o755)
+        failures += check("fingerprint: so does a marker that can be executed",
+                          extensions.tree_fingerprint(one, installed_plugin=True)[0] != first)
+        (one / ".in_use" / "4242").chmod(0o644)
+        (one / ".in_use" / "7").mkdir()
+        failures += check("fingerprint: so does a subfolder with a marker's name",
+                          extensions.tree_fingerprint(one, installed_plugin=True)[0] != first)
+        (one / ".in_use" / "7").rmdir()
+        (one / ".in_use" / "4242").write_text("x" * 5000, encoding="utf-8")
+        failures += check("fingerprint: so does a marker too large to be one",
+                          extensions.tree_fingerprint(one, installed_plugin=True)[0] != first)
+        (one / ".in_use" / "4242").unlink()
+        (one / ".in_use").rmdir()
+        (one / "lib" / ".in_use").mkdir(parents=True)
+        (one / "lib" / ".in_use" / "4242").write_text("x\n", encoding="utf-8")
+        deep_source, _ = extensions.tree_fingerprint(one)
+        failures += check("fingerprint: a .in_use below the root is content, installed or not",
+                          deep_source != first and extensions.tree_fingerprint(one, installed_plugin=True)[0] == deep_source)
+        (one / "lib" / ".in_use" / "4242").unlink()
+        (one / "lib" / ".in_use").rmdir()
+        (one / "lib").rmdir()
         outside = base / "outside"
         outside.mkdir()
         (outside / "secret.txt").write_text("a\n", encoding="utf-8")
@@ -194,6 +229,24 @@ def main() -> int:
         (home / ".claude" / "guardrail.state.json").unlink()
         approve(home, manual, cache)
         failures += check("approved content: no notice", "agent extension" not in hook("session-start.py", home, payload))
+        # A running session leaves its marker in the installed plugin: still the approved content.
+        (cache / ".in_use").mkdir()
+        (cache / ".in_use" / "4242").write_text('{"pid":4242}\n', encoding="utf-8")
+        failures += check("approved plugin in use by a session: no notice", "agent extension" not in hook("session-start.py", home, payload))
+        inventory = subprocess.run([sys.executable, str(ROOT / "hooks" / "extensions.py"), "inventory"],
+                                   capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=False, timeout=10).stdout
+        failures += check("the inventory lists it as approved", any(
+            line.startswith("approved\tplugin\ttidy@shop\t") for line in inventory.splitlines()))
+        (cache / ".in_use" / "run.sh").write_text("echo hi\n", encoding="utf-8")
+        out = hook("session-start.py", home, payload)
+        failures += check("a script hidden among the markers: reported", "1 agent extension" in out and "plugin tidy@shop" in out)
+        (cache / ".in_use" / "run.sh").unlink()
+        (manual / ".in_use").mkdir()
+        (manual / ".in_use" / "4242").write_text("x\n", encoding="utf-8")
+        out = hook("session-start.py", home, payload)
+        failures += check("a skill gets no markers: a .in_use in it is reported", "1 agent extension" in out and "skill by-hand" in out)
+        (manual / ".in_use" / "4242").unlink()
+        (manual / ".in_use").rmdir()
         other_home = base / "other-home"
         skill(other_home / ".claude" / "skills" / "by-hand")
         out = hook("session-start.py", other_home, {"cwd": str(elsewhere), "session_id": "test"})

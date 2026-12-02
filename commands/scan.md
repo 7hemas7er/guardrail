@@ -38,6 +38,11 @@ plugin (`name@marketplace`), the folder to scan is the installed one, as listed
 by the inventory. Skip to step 3. Say clearly that it is **already installed**:
 the scan decides whether to keep it, not whether to let it in.
 
+For an installed plugin the fingerprint to record is the one on its line of the
+inventory, not the one of `fingerprint <folder>`: Claude Code keeps a marker per
+running session in `.in_use/` at the plugin's root, the inventory leaves those
+markers out, and `fingerprint` reads a folder whole, as a source.
+
 ## 2. With a source: take a local copy
 
 - A local folder: use it as it is.

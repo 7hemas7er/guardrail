@@ -38,6 +38,14 @@ MAX_FILES = 5000
 MAX_BYTES = 64 * 1024 * 1024
 # Not content of the extension: git's own store, and what a run leaves behind.
 SKIPPED_DIRS = frozenset({".git", "__pycache__"})
+# Claude Code keeps one marker per running session, named by its process id, in
+# `.in_use/` at the root of an installed plugin. With it in the fingerprint an installed
+# plugin never matched the copy that was scanned, and its value changed with every
+# session (2026-12-02: jev-hooks 0.24.4 differed from an export of its commit by this
+# folder alone). It is left out only of an installed plugin, only at its root, and only
+# while it holds nothing but such markers: anything else in it is content again.
+IN_USE_DIR = ".in_use"
+IN_USE_MARKER_BYTES = 4096
 
 # Launchers that download and run a package: `npx skills add …`.
 RUNNERS = {"npx": 0, "bunx": 0, "pnpx": 0, "pnpm": 1, "yarn": 1, "npm": 1, "bun": 1}
@@ -63,8 +71,13 @@ def claude_home() -> Path:
 # Fingerprint
 # ---------------------------------------------------------------------------
 
-def tree_fingerprint(root: Path, deadline: float | None = None) -> tuple[str | None, str]:
+def tree_fingerprint(root: Path, deadline: float | None = None, installed_plugin: bool = False) -> tuple[str | None, str]:
     """(sha256 of the folder's content, "") or (None, why it was not taken).
+
+    `installed_plugin` leaves out the session markers Claude Code adds to a plugin it
+    installed (`IN_USE_DIR`), so that the value is the one of the copy that was scanned.
+    A source is always fingerprinted whole: one that ships such a folder does not match
+    after the install, and is reported.
 
     Names, content and the executable bit of every file count. A link that stays inside
     the folder is recorded as a link; a folder with a link that leaves it gets no
@@ -75,7 +88,7 @@ def tree_fingerprint(root: Path, deadline: float | None = None) -> tuple[str | N
     (security review of the push, 2026-12-01).
     """
     try:
-        return _tree_fingerprint(root, deadline)
+        return _tree_fingerprint(root, deadline, installed_plugin)
     except (OSError, RuntimeError, ValueError) as exc:
         return None, f"cannot be read ({type(exc).__name__})"
 
@@ -84,7 +97,26 @@ def _fail(error: OSError) -> None:
     raise error
 
 
-def _tree_fingerprint(root: Path, deadline: float | None) -> tuple[str | None, str]:
+def _session_markers(folder: Path) -> bool:
+    """Whether `folder` holds only what Claude Code writes there: regular files, not
+    executable, small, named by a process id. A link, a subfolder, a script or a name
+    of another kind makes it content, which the fingerprint must cover."""
+    try:
+        if folder.is_symlink():
+            return False
+        with os.scandir(folder) as found:
+            for entry in found:
+                if not (entry.name.isascii() and entry.name.isdigit()):
+                    return False
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o111 or info.st_size > IN_USE_MARKER_BYTES:
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def _tree_fingerprint(root: Path, deadline: float | None, installed_plugin: bool = False) -> tuple[str | None, str]:
     try:
         root = root.resolve()
     except (OSError, RuntimeError):
@@ -103,6 +135,8 @@ def _tree_fingerprint(root: Path, deadline: float | None) -> tuple[str | None, s
             if name in SKIPPED_DIRS:
                 continue
             full = Path(current) / name
+            if installed_plugin and name == IN_USE_DIR and Path(current) == root and _session_markers(full):
+                continue
             # A link to a folder is listed among the dirs: recorded, never entered.
             if full.is_symlink():
                 entries.append((os.path.relpath(full, root), full))
@@ -500,7 +534,7 @@ def unapproved(exclude: Path | None = None, seconds: float = 4.0) -> list[tuple[
     deadline = time.monotonic() + seconds
     missing = []
     for kind, name, folder in installed(exclude):
-        fingerprint, _ = tree_fingerprint(folder, deadline)
+        fingerprint, _ = tree_fingerprint(folder, deadline, installed_plugin=kind == "plugin")
         if fingerprint is None or fingerprint not in allowed:
             missing.append((kind, name, fingerprint or ""))
     return missing
@@ -517,7 +551,7 @@ def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[1] == "inventory":
         allowed = approved_fingerprints()
         for kind, name, folder in installed():
-            fingerprint, why = tree_fingerprint(folder)
+            fingerprint, why = tree_fingerprint(folder, installed_plugin=kind == "plugin")
             status = "approved" if fingerprint in allowed else "not approved" if fingerprint else f"no fingerprint ({why})"
             print(f"{status}\t{kind}\t{name}\t{fingerprint or '-'}\t{folder}")
         return 0
