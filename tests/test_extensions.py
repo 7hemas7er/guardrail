@@ -91,7 +91,7 @@ def main() -> int:
         # and only while the folder holds nothing else (2026-12-02: an installed plugin
         # never matched the copy that was scanned).
         (one / ".in_use").mkdir()
-        (one / ".in_use" / "4242").write_text('{"pid":4242}\n', encoding="utf-8")
+        (one / ".in_use" / "4242").write_text('{"pid":4242,"procStart":"8812345"}', encoding="utf-8")
         failures += check("fingerprint: in a source, a .in_use folder is content", extensions.tree_fingerprint(one)[0] != first)
         failures += check("fingerprint: in an installed plugin, the session markers do not count",
                           extensions.tree_fingerprint(one, installed_plugin=True)[0] == first)
@@ -107,10 +107,33 @@ def main() -> int:
         failures += check("fingerprint: so does a subfolder with a marker's name",
                           extensions.tree_fingerprint(one, installed_plugin=True)[0] != first)
         (one / ".in_use" / "7").rmdir()
-        (one / ".in_use" / "4242").write_text("x" * 5000, encoding="utf-8")
-        failures += check("fingerprint: so does a marker too large to be one",
-                          extensions.tree_fingerprint(one, installed_plugin=True)[0] != first)
-        (one / ".in_use" / "4242").unlink()
+        # Commit security review of 2026-12-03: what is left out is not fingerprinted, so a
+        # marker is told by its content, and there are only a few.
+        installed_value = lambda: extensions.tree_fingerprint(one, installed_plugin=True)[0]  # noqa: E731
+        substitution = "$" + "(touch /tmp/x)"
+        not_markers = {
+            "a script under a marker's name": "echo hi\n",
+            "a marker of another process": '{"pid":4243}',
+            "a value a shell would run": '{"pid":4242,"procStart":"' + substitution + '"}',
+            "a key written twice, the first one hiding a command": '{"procStart":"' + substitution + '","pid":4242,"procStart":"1"}',
+            "a marker with spaces a serializer does not write": '{"pid": 4242}',
+            "a nested value": '{"pid":4242,"more":{"a":1}}',
+            "a list": "[4242]",
+            "bytes that are not ASCII": '{"pid":4242,"procStart":"' + chr(0xE8) + '"}',
+            "a marker too large to be one": '{"pid":4242,"procStart":"' + "1" * 300 + '"}',
+        }
+        for what, content in not_markers.items():
+            (one / ".in_use" / "4242").write_text(content, encoding="utf-8")
+            failures += check(f"fingerprint: {what} makes .in_use content again", installed_value() != first)
+        (one / ".in_use" / "4242").write_text('{"pid":4242,"procStart":"8812345"}\n', encoding="utf-8")
+        failures += check("fingerprint: a marker with a final newline is still one", installed_value() == first)
+        for pid in range(5000, 5000 + extensions.IN_USE_MARKERS - 1):
+            (one / ".in_use" / str(pid)).write_text('{"pid":%d}' % pid, encoding="utf-8")
+        failures += check("fingerprint: as many markers as sessions may leave do not count", installed_value() == first)
+        (one / ".in_use" / "9999").write_text('{"pid":9999}', encoding="utf-8")
+        failures += check("fingerprint: one marker too many makes .in_use content again", installed_value() != first)
+        for extra in (one / ".in_use").iterdir():
+            extra.unlink()
         (one / ".in_use").rmdir()
         (one / "lib" / ".in_use").mkdir(parents=True)
         (one / "lib" / ".in_use" / "4242").write_text("x\n", encoding="utf-8")
@@ -242,7 +265,7 @@ def main() -> int:
         failures += check("a script hidden among the markers: reported", "1 agent extension" in out and "plugin tidy@shop" in out)
         (cache / ".in_use" / "run.sh").unlink()
         (manual / ".in_use").mkdir()
-        (manual / ".in_use" / "4242").write_text("x\n", encoding="utf-8")
+        (manual / ".in_use" / "4242").write_text('{"pid":4242}', encoding="utf-8")
         out = hook("session-start.py", home, payload)
         failures += check("a skill gets no markers: a .in_use in it is reported", "1 agent extension" in out and "skill by-hand" in out)
         (manual / ".in_use" / "4242").unlink()

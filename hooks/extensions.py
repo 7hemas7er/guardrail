@@ -44,8 +44,17 @@ SKIPPED_DIRS = frozenset({".git", "__pycache__"})
 # session (2026-12-02: jev-hooks 0.24.4 differed from an export of its commit by this
 # folder alone). It is left out only of an installed plugin, only at its root, and only
 # while it holds nothing but such markers: anything else in it is content again.
+# What is left out is not fingerprinted, so a marker is recognized by its content and
+# not by its name: `{"pid":<the file's name>,"procStart":"<digits>"}`, written exactly
+# as a serializer writes it, with values that are numbers or short words without any
+# character a shell or an interpreter would act on. A few of them at most: the check
+# reads them all, and a folder of thousands is content for the walk and its limits.
 IN_USE_DIR = ".in_use"
-IN_USE_MARKER_BYTES = 4096
+IN_USE_MARKERS = 64
+IN_USE_MARKER_BYTES = 256
+IN_USE_NAME = re.compile(r"[1-9][0-9]{0,9}\Z")
+IN_USE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,31}\Z")
+IN_USE_TEXT = re.compile(r"[0-9A-Za-z:.+\-]{0,64}\Z")
 
 # Launchers that download and run a package: `npx skills add …`.
 RUNNERS = {"npx": 0, "bunx": 0, "pnpx": 0, "pnpm": 1, "yarn": 1, "npm": 1, "bun": 1}
@@ -97,21 +106,51 @@ def _fail(error: OSError) -> None:
     raise error
 
 
+def _session_marker(path: Path, name: str) -> bool:
+    """Whether the file is one marker, by its content (see `IN_USE_DIR`)."""
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o111 or info.st_size > IN_USE_MARKER_BYTES:
+            return False
+        raw = handle.read(IN_USE_MARKER_BYTES + 1)
+    if len(raw) > IN_USE_MARKER_BYTES:
+        return False
+    try:
+        text = raw.decode("ascii")
+        data = json.loads(text)
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or type(data.get("pid")) is not int or str(data["pid"]) != name:
+        return False
+    for key, value in data.items():
+        if not IN_USE_KEY.match(key):
+            return False
+        if type(value) is not int and not (isinstance(value, str) and IN_USE_TEXT.match(value)):
+            return False
+    # The parser forgives what a marker never has: a key written twice (the first value
+    # is dropped, and could be anything), spaces, escapes. Written back, it must be the
+    # same bytes.
+    return text in (compact := json.dumps(data, separators=(",", ":")), compact + "\n")
+
+
 def _session_markers(folder: Path) -> bool:
-    """Whether `folder` holds only what Claude Code writes there: regular files, not
-    executable, small, named by a process id. A link, a subfolder, a script or a name
-    of another kind makes it content, which the fingerprint must cover."""
+    """Whether `folder` holds only what Claude Code writes there: a few markers, each
+    named by a process id and holding that id. A link, a subfolder, a script, one file
+    too many or a marker that says anything else makes it content, which the
+    fingerprint must cover."""
     try:
         if folder.is_symlink():
             return False
+        seen = 0
         with os.scandir(folder) as found:
             for entry in found:
-                if not (entry.name.isascii() and entry.name.isdigit()):
+                seen += 1
+                if seen > IN_USE_MARKERS or not IN_USE_NAME.match(entry.name):
                     return False
-                info = entry.stat(follow_symlinks=False)
-                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o111 or info.st_size > IN_USE_MARKER_BYTES:
+                if not entry.is_file(follow_symlinks=False) or not _session_marker(Path(entry.path), entry.name):
                     return False
-    except OSError:
+    except (OSError, ValueError, RecursionError):
         return False
     return True
 
