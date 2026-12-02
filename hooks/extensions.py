@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 from pathlib import Path
@@ -41,13 +42,14 @@ SKIPPED_DIRS = frozenset({".git", "__pycache__"})
 # Launchers that download and run a package: `npx skills add …`.
 RUNNERS = {"npx": 0, "bunx": 0, "pnpx": 0, "pnpm": 1, "yarn": 1, "npm": 1, "bun": 1}
 RUNNER_SUBCOMMANDS = frozenset({"dlx", "exec", "x"})
-RUNNER_VALUE_FLAGS = frozenset({"-p", "--package", "-c", "--call", "--registry", "--cache", "--userconfig"})
 RUNNER_CALL_FLAGS = frozenset({"-c", "--call"})
 # The installers of skills, by the base name of the package.
 SKILLS_PACKAGES = frozenset({"skills", "add-skill", "openskills"})
 SKILLS_INSTALL = frozenset({"add", "install", "i", "a", "update", "upgrade"})
 CLAUDE_VALUE_FLAGS = frozenset({"--scope", "-s", "--settings", "--model", "--add-dir"})
 OPAQUE = re.compile(r"[$`*?{}]|\(\)")
+# `2>&1`, `>&2`, `2>&-`, and the `2>` that is left when the line is split at the `&`.
+FD_DUPLICATION = re.compile(r"\d*(?:>>?|<)&?(?:\d+|-)?")
 REMOTE = re.compile(r"^(?:[a-z][a-z0-9+.\-]*://|git@|[\w.\-]+@[\w.\-]+:|github:|gitlab:)", re.I)
 
 
@@ -65,7 +67,22 @@ def tree_fingerprint(root: Path, deadline: float | None = None) -> tuple[str | N
     Names, content and the executable bit of every file count. A link that stays inside
     the folder is recorded as a link; a folder with a link that leaves it gets no
     fingerprint at all, because what it would install is not all in the folder.
+
+    It never raises. An exception would reach the hook's "internal error, tool let
+    through": a loop of links in the folder (`a -> a`) let any install pass
+    (security review of the push, 2026-12-01).
     """
+    try:
+        return _tree_fingerprint(root, deadline)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"cannot be read ({type(exc).__name__})"
+
+
+def _fail(error: OSError) -> None:
+    raise error
+
+
+def _tree_fingerprint(root: Path, deadline: float | None) -> tuple[str | None, str]:
     try:
         root = root.resolve()
     except (OSError, RuntimeError):
@@ -74,7 +91,9 @@ def tree_fingerprint(root: Path, deadline: float | None = None) -> tuple[str | N
         return None, "not a folder"
     entries: list[tuple[str, Path]] = []
     total = 0
-    for current, dirs, files in os.walk(root, followlinks=False):
+    # onerror: a subfolder that cannot be listed would otherwise be left out of the
+    # fingerprint without a word, and approved content could hide in it.
+    for current, dirs, files in os.walk(root, followlinks=False, onerror=_fail):
         # Sorted in place: the walk, and therefore the fingerprint, does not depend
         # on the order the filesystem lists entries in.
         kept = []
@@ -107,12 +126,21 @@ def tree_fingerprint(root: Path, deadline: float | None = None) -> tuple[str | N
                     return None, f"a link leaves the folder: {relative}"
                 digest.update(b"L" + os.readlink(path).encode("utf-8", "surrogateescape") + b"\0")
                 continue
-            info = path.stat()
-            total += info.st_size
-            if total > MAX_BYTES:
-                return None, f"more than {MAX_BYTES // (1024 * 1024)} MiB"
-            digest.update(b"X" if info.st_mode & 0o111 else b"F")
-            with open(path, "rb") as handle:
+            # Only regular files are read. Opening a FIFO waits for a writer, and a hook
+            # that hangs until its timeout lets the tool through; a device or a socket
+            # is not content anyone reviewed. Checked before the open and again on the
+            # open descriptor, so a file swapped in between does not slip through.
+            if not stat.S_ISREG(path.lstat().st_mode):
+                return None, f"not a regular file: {relative}"
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(descriptor, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    return None, f"not a regular file: {relative}"
+                total += info.st_size
+                if total > MAX_BYTES:
+                    return None, f"more than {MAX_BYTES // (1024 * 1024)} MiB"
+                digest.update(b"X" if info.st_mode & 0o111 else b"F")
                 while block := handle.read(1 << 20):
                     digest.update(hashlib.sha256(block).digest())
             digest.update(b"\0")
@@ -281,6 +309,10 @@ def install_request(tokens: list[str], cwd: str = "", cwd_known: bool = True) ->
     """The extension install in a command already split into tokens and stripped of
     `sudo`, `env` and the like; None if the command installs none. `cwd_known` is
     false after a `cd` whose target could not be read."""
+    # A duplication of descriptors (`2>&1`, `>&2`, `2>&-`) is left among the tokens by
+    # the shell splitter: it is not a word of the command, and read as one it became a
+    # second operand or a destination (`git clone <URL> "$d" 2>&1`).
+    tokens = [token for token in tokens if not FD_DUPLICATION.fullmatch(token)]
     if not tokens:
         return None
     program = os.path.basename(tokens[0])
@@ -291,60 +323,112 @@ def install_request(tokens: list[str], cwd: str = "", cwd_known: bool = True) ->
             if not args or args[0] not in RUNNER_SUBCOMMANDS:
                 return None
             args = args[1:]
-        # A `-c '…'` string is judged apart, as a shell string (`runner_calls`); the
-        # command is read here as well, in case the `-c` belonged to the package.
-        rest = _positionals(args, RUNNER_VALUE_FLAGS)
-        if not rest:
-            return None
-        program, args = rest[0], args[args.index(rest[0]) + 1:]
-        if OPAQUE.search(program):
-            words = _positionals(args, frozenset())
-            if words and words[0] in SKILLS_INSTALL:
-                return Install("package", program, why="the package the runner would execute is built by the shell and cannot be read here, and it is asked to add, install or update something")
-            return None
-        program = package_name(program)
+        # Which word is the package is not read from the runner's options: the flags of
+        # npm, pnpm, yarn and bun that take a value are many, and one missing from a
+        # list moved the package (`npx --prefix /x skills add <URL>` ran `skills` and
+        # was read as the package `/x`; security review of the push, 2026-12-01). Every
+        # word is tried as the package instead, and the first that spells an install
+        # answers. A `-c '…'` string is judged apart, as a shell string (`runner_calls`).
+        for index, word in enumerate(args):
+            if word.startswith("-"):
+                continue
+            rest = args[index + 1:]
+            if OPAQUE.search(word):
+                words = _positionals(rest, frozenset())
+                if words and words[0] in SKILLS_INSTALL:
+                    return Install("package", word, why="the package the runner would execute is built by the shell and cannot be read here, and it is asked to add, install or update something")
+                continue
+            found = _program_install(package_name(word), rest, cwd, cwd_known)
+            if found is not None:
+                return found
+        return None
+    return _program_install(program, args, cwd, cwd_known)
+
+
+def _verb(words: list[str], verbs: tuple[str, ...] | frozenset[str]) -> int | None:
+    """Where the first of `verbs` stands among `words`. Looked for, not expected first:
+    an option that takes a value and is missing from the lists here would push it on
+    (`claude --permission-mode auto plugin install …`)."""
+    return next((index for index, word in enumerate(words) if word in verbs), None)
+
+
+def _one_source(what: str, operands: list[str], cwd: str) -> Install:
+    if len(operands) > 1:
+        # With an option of unknown arity in between (`add --x ./approved <URL>`) the
+        # source may be any of them: an approved folder must not vouch for the rest.
+        return Install(what, " ".join(operands), why="more than one operand: which one is the source cannot be told here. Install one source at a time, without options of the installer between")
+    return _source(what, operands[0] if operands else "", cwd)
+
+
+def _program_install(program: str, args: list[str], cwd: str, cwd_known: bool) -> Install | None:
     if program in SKILLS_PACKAGES:
         words = _positionals(args, frozenset({"--skill", "-s", "--agent", "-a"}))
-        if not words or words[0] not in SKILLS_INSTALL:
+        at = _verb(words, SKILLS_INSTALL)
+        if at is None:
             return None
-        if words[0] in ("update", "upgrade"):
-            return Install("skills update", " ".join(words[1:]), why="an update replaces installed skills with whatever their sources serve now")
-        return _source("skill", words[1] if len(words) > 1 else "", cwd)
+        if words[at] in ("update", "upgrade"):
+            return Install("skills update", " ".join(words[at + 1:]), why="an update replaces installed skills with whatever their sources serve now")
+        return _one_source("skill", words[at + 1:], cwd)
 
-    if program == "claude":
+    if program in ("claude", "claude-code"):
         words = _positionals(args, CLAUDE_VALUE_FLAGS)
-        if len(words) < 2 or words[0] not in ("plugin", "plugins"):
+        at = _verb(words, ("plugin", "plugins"))
+        if at is None:
             return None
-        if words[1] in ("install", "i"):
-            return _marketplace_plugin(words[2] if len(words) > 2 else "")
-        if words[1] == "update":
-            return Install("plugin update", " ".join(words[2:]), why="an update replaces the plugin with whatever its marketplace serves now")
-        if words[1] == "marketplace" and len(words) > 2 and words[2] in ("add", "update"):
-            if words[2] == "update":
-                return Install("marketplace update", " ".join(words[3:]), why="an update replaces the marketplace with whatever its repository serves now")
-            return _source("marketplace", words[3] if len(words) > 3 else "", cwd)
-        return None
+        words = words[at + 1:]
+        at = _verb(words, ("install", "i", "update", "marketplace"))
+        if at is None:
+            return None
+        verb, words = words[at], words[at + 1:]
+        if verb in ("install", "i"):
+            if len(words) > 1:
+                return Install(f"plugin {' '.join(words)}", " ".join(words), why="more than one operand: which one is the plugin cannot be told here. Install one plugin at a time")
+            return _marketplace_plugin(words[0] if words else "")
+        if verb == "update":
+            return Install("plugin update", " ".join(words), why="an update replaces the plugin with whatever its marketplace serves now")
+        at = _verb(words, ("add", "update"))
+        if at is None:
+            return None
+        if words[at] == "update":
+            return Install("marketplace update", " ".join(words[at + 1:]), why="an update replaces the marketplace with whatever its repository serves now")
+        return _one_source("marketplace", words[at + 1:], cwd)
 
     if program == "git" and "clone" in args:
-        # `git -C <dir> clone`: the clone lands relative to <dir>, not to the cwd.
-        before = args[:args.index("clone")]
-        for index, arg in enumerate(before[:-1]):
-            if arg == "-C":
-                if OPAQUE.search(before[index + 1]):
-                    cwd_known = False
-                    continue
-                moved = Path(os.path.expanduser(before[index + 1]))
-                cwd = str(moved if moved.is_absolute() else Path(cwd or os.getcwd()) / moved)
-        words = _positionals(args[args.index("clone") + 1:], frozenset({"-b", "--branch", "--depth", "-o", "--origin", "-c", "--config", "--reference", "--separate-git-dir", "-j", "--jobs", "--filter"}))
-        if not words:
-            return None
-        target = Path(os.path.expanduser(words[1])) if len(words) > 1 else Path(cwd or os.getcwd()) / Path(words[0].rstrip("/")).name.removesuffix(".git")
+        return _clone(args, cwd, cwd_known)
+    return None
+
+
+GIT_CLONE_VALUE_FLAGS = frozenset({"-b", "--branch", "--depth", "-o", "--origin", "-c", "--config", "--reference", "--separate-git-dir", "-j", "--jobs", "--filter"})
+
+
+def _clone(args: list[str], cwd: str, cwd_known: bool) -> Install | None:
+    # `git -C <dir> clone`: the clone lands relative to <dir>, not to the cwd.
+    before = args[:args.index("clone")]
+    for index, arg in enumerate(before[:-1]):
+        if arg == "-C":
+            if OPAQUE.search(before[index + 1]):
+                cwd_known = False
+                continue
+            moved = Path(os.path.expanduser(before[index + 1]))
+            cwd = str(moved if moved.is_absolute() else Path(cwd or os.getcwd()) / moved)
+    words = _positionals(args[args.index("clone") + 1:], GIT_CLONE_VALUE_FLAGS)
+    if not words:
+        return None
+    # The destination is the second word, unless an option of clone that takes a value
+    # and is missing from the list shifted it (`--template /t <URL> ~/.claude/skills/x`):
+    # every word after the first is taken as a possible destination. Without one, the
+    # clone lands in the cwd under the repository's name.
+    named = words[1:]
+    targets = [(word, Path(os.path.expanduser(word))) for word in named] or [
+        (words[0], Path(Path(words[0].rstrip("/")).name.removesuffix(".git")))
+    ]
+    for word, target in targets:
+        if named and OPAQUE.search(word):
+            continue  # a destination built by the shell: not read here
         if not target.is_absolute():
+            if not cwd_known:
+                return Install("clone", words[0], why="it follows a cd to a folder built by the shell, so where it lands cannot be read here; give the clone an absolute destination")
             target = Path(cwd or os.getcwd()) / target
-        if len(words) > 1 and OPAQUE.search(words[1]):
-            return None
-        if not cwd_known and not (len(words) > 1 and Path(os.path.expanduser(words[1])).is_absolute()):
-            return Install("clone", words[0], why="it follows a cd to a folder built by the shell, so where it lands cannot be read here; give the clone an absolute destination")
         if skills_folder(Path(os.path.normpath(target))):
             return Install("skill", words[0], why="a clone straight into a skills folder installs whatever the repository serves now")
     return None
@@ -368,34 +452,47 @@ def installed(exclude: Path | None = None) -> list[tuple[str, str, Path]]:
         names = []
     for name in names:
         folder = skills / name
-        if folder.is_dir() and not name.startswith("."):
+        if _is_dir(folder) and not name.startswith("."):
             found.append(("skill", name, folder))
     plugins = _read(claude_home() / "plugins" / "installed_plugins.json").get("plugins")
     for name in sorted(plugins) if isinstance(plugins, dict) else []:
         for record in plugins[name] if isinstance(plugins[name], list) else []:
             path = record.get("installPath") if isinstance(record, dict) else None
-            if isinstance(path, str) and Path(path).is_dir():
+            if isinstance(path, str) and _is_dir(Path(path)):
                 found.append(("plugin", name, Path(path)))
     if exclude is not None:
         try:
             own = exclude.resolve()
-            found = [item for item in found if item[2].resolve() != own]
-        except (OSError, RuntimeError):
-            pass
+        except (OSError, RuntimeError, ValueError):
+            own = None
+        found = [item for item in found if own is None or _resolved(item[2]) != own]
     return found
+
+
+def _is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except (OSError, ValueError):  # a NUL in a recorded path raises ValueError
+        return False
+
+
+def _resolved(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def unapproved(exclude: Path | None = None, seconds: float = 4.0) -> list[tuple[str, str, str]]:
     """[(kind, name, fingerprint or "")] of the installed extensions whose content is
-    not approved. "" means the fingerprint could not be taken (too large, unreadable).
-    What does not fit in `seconds` is left out: it is seen at the next session."""
+    not approved. "" means no fingerprint: too large, unreadable, not a regular file,
+    or not reached in `seconds`. Those are listed, never dropped: a slow or broken
+    extension must not hide the ones after it (security review of the push, 2026-12-01)."""
     allowed = approved_fingerprints()
     deadline = time.monotonic() + seconds
     missing = []
     for kind, name, folder in installed(exclude):
-        fingerprint, why = tree_fingerprint(folder, deadline)
-        if why == "out of time":
-            break
+        fingerprint, _ = tree_fingerprint(folder, deadline)
         if fingerprint is None or fingerprint not in allowed:
             missing.append((kind, name, fingerprint or ""))
     return missing

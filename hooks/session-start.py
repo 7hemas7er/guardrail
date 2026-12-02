@@ -139,17 +139,21 @@ def notices(cwd: Path) -> list[tuple[str, str]]:
     return []
 
 
-def extension_notices() -> list[tuple[str, str]]:
-    """Skills and plugins on this machine whose content nobody approved. It is how an
-    install made by hand (`/plugin install`, a terminal) gets noticed: no hook sees it.
-    One key per content: an extension that changes is reported again."""
+def extension_notices() -> tuple[list[tuple[str, str]], str]:
+    """Skills and plugins on this machine whose content nobody approved, and why the
+    inventory failed ("" if it ran). It is how an install made by hand (`/plugin
+    install`, a terminal) gets noticed: no hook sees it. One key per content: an
+    extension that changes is reported again."""
     try:
         import extensions
 
         missing = extensions.unapproved(exclude=root)
-    except Exception:  # noqa: BLE001 — the inventory must never break the session start
-        return []
-    return [(f"extension:{kind}:{name}:{fingerprint[:16]}", f"{kind} {name}") for kind, name, fingerprint in missing]
+    except Exception as exc:  # noqa: BLE001 — the inventory must never break the session start
+        return [], type(exc).__name__
+    return [
+        (f"extension:{kind}:{name}:{fingerprint[:16]}", f"{kind} {name}" + ("" if fingerprint else " (no fingerprint)"))
+        for kind, name, fingerprint in missing
+    ], ""
 
 
 try:
@@ -163,7 +167,16 @@ try:
     ]
     new = [(key, text) for key, text in notices(cwd) if key not in seen]
     # Applies in every folder, active or not: extensions belong to the machine.
-    fresh = [(key, label) for key, label in extension_notices() if key not in seen]
+    found, failed = extension_notices()
+    fresh = [(key, label) for key, label in found if key not in seen]
+    if failed:
+        # Without a key: repeated at every session for as long as the inventory fails,
+        # rather than an error that silences the notice (security review, 2026-12-01).
+        new.append((
+            "",
+            f"The check of the agent extensions installed on this machine did not run ({failed}): skills and "
+            "plugins installed by hand were not looked at. `/guardrail:scan` without arguments lists them.",
+        ))
     if fresh:
         labels = [label for _, label in fresh]
         listed = ", ".join(labels[:12]) + (f" and {len(labels) - 12} more" if len(labels) > 12 else "")

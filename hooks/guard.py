@@ -3374,6 +3374,11 @@ def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0) -> None:
             ask(f"the script {path.name} touches the guardrail or Claude Code configuration — {found.reason}")
 
 
+# The words without which no command can install an extension: runners, installers of
+# skills, `claude plugin`, `git clone`. Used only when the check itself fails.
+EXTENSION_WORDS = re.compile(r"\b(?:npx|bunx|pnpx|dlx|exec|x|skills|add-skill|openskills|plugins?|clone)\b")
+
+
 def check_extension_install(cmd: str, cwd: str = "", depth: int = 0, cwd_known: bool = True) -> None:
     """Installing a skill or a plugin: only content that was read and approved.
 
@@ -3482,7 +3487,18 @@ def decide(payload: dict) -> None:
     # Extensions are installed for the whole machine: the check does not depend on
     # the folder the session happens to be in.
     if tool == "Bash":
-        check_extension_install(str(tool_input.get("command", "")), cwd)
+        command = str(tool_input.get("command", ""))
+        try:
+            check_extension_install(command, cwd)
+        except Decision:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # Elsewhere a bug in the guard lets the tool through. Here that would turn
+            # any error in reading an extension folder into an approved install
+            # (security review of the push, 2026-12-01): a command that may install
+            # one is denied instead, and the rest go on to the other rules.
+            if EXTENSION_WORDS.search(command):
+                deny(f"install of an agent extension: the check failed ({type(exc).__name__}), so the content cannot be matched to an approval. Run /guardrail:scan on it.")
 
     # Where guardrail is off only the rules that protect guardrail itself apply.
     # Without them, a session opened in any folder could turn it off or loosen
