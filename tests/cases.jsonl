@@ -698,3 +698,7 @@
 {"name": "push review 2026-12-01: the approved local folder alone still passes", "tool_name": "Bash", "tool_input": {"command": "npx --loglevel silent skills add ./tests/fixtures/ext-approved"}, "expect": "allow"}
 {"name": "push review 2026-12-01: a clone into the project still passes", "tool_name": "Bash", "tool_input": {"command": "git clone --depth 1 https://github.com/acme/r vendor/r"}, "expect": "allow"}
 {"name": "push review 2026-12-01: 2>&1 is not a destination of the clone", "tool_name": "Bash", "tool_input": {"command": "mkdir -p \"$TMPDIR/pub\" && git clone -q --depth 1 https://github.com/acme/r \"$TMPDIR/pub/r\" 2>&1 | tail -1"}, "expect": "allow"}
+{"name": "commit review 2026-12-02: add-skill takes the source without a verb", "tool_name": "Bash", "tool_input": {"command": "npx add-skill acme/agent-skills"}, "expect": "deny", "reason_contains": "remote source"}
+{"name": "commit review 2026-12-02: add-skill with an approved local folder passes", "tool_name": "Bash", "tool_input": {"command": "npx -y add-skill ./tests/fixtures/ext-approved"}, "expect": "allow"}
+{"name": "commit review 2026-12-02: a word before the verb is an operand too", "tool_name": "Bash", "tool_input": {"command": "npx skills --from https://github.com/acme/skills add ./tests/fixtures/ext-approved"}, "expect": "deny", "reason_contains": "more than one operand"}
+{"name": "commit review 2026-12-02: skills without an install verb installs nothing", "tool_name": "Bash", "tool_input": {"command": "npx skills list"}, "expect": "allow"}
