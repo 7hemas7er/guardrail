@@ -1202,14 +1202,56 @@ def plugin_data(arg: str) -> bool:
     return real != base and is_inside(real, base)
 
 
-def write_targets(segment: str) -> list[str]:
+OWN_FINGERPRINT_FLAGS = {"-I", "-B"}
+
+
+def own_fingerprint(tokens: list[str], cwd: str) -> bool:
+    """`python3 <this plugin's extensions.py> fingerprint <folder>` and nothing else.
+
+    It is the command `/guardrail:scan` tells the agent to run, and it only reads the
+    folder: the code is the module this hook imports, so it is trusted as much as the
+    hook is. False positive of 2026-12-02: the fingerprint of a plugin in
+    `~/.claude/plugins/marketplaces/` was denied as a modification of the plugins,
+    and the scan of a marketplace already on the machine could not be done as written.
+
+    Everything else errs towards blocking: another script, a link that leads
+    elsewhere, a second folder, a flag that makes Python run other code (`-`, `-i`,
+    `-m`, `-c`, `-W x`), a prefix that changes its environment (`env PYTHONPATH=…`).
+    A relative script is read from the session's folder, not from a `cd` earlier in
+    the line.
+
+    A last token `2>` is what the cut at `&` leaves of `2>&1`: it is not an operand.
+    The targets of the redirections are read elsewhere, and stay targets.
+    """
+    if tokens and re.fullmatch(r"\d*>>?", tokens[-1]):
+        tokens = tokens[:-1]
+    if len(tokens) < 4 or os.path.basename(tokens[0]) not in ("python", "python3"):
+        return False
+    args = tokens[1:]
+    operands = [a for a in args if not a.startswith("-")]
+    if any(a not in OWN_FINGERPRINT_FLAGS for a in args if a.startswith("-")):
+        return False
+    if len(operands) != 3 or operands[1] != "fingerprint" or args[-3:] != operands:
+        return False
+    if any(c in operands[0] for c in "'\"();`$|&<>*?[]{}\\\n"):
+        return False
+    try:
+        return as_path(operands[0], cwd).resolve() == Path(extensions.__file__).resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+def write_targets(segment: str, cwd: str = "") -> list[str]:
     """The operands the command *writes* to. A read command has none."""
     targets = redirect_targets(segment)
-    tokens = without_prefixes(shell_tokens(segment))
+    unprefixed = shell_tokens(segment)
+    tokens = without_prefixes(unprefixed)
     if not tokens:
         return targets
     mode = WRITER_TARGETS.get(os.path.basename(tokens[0]))
     if mode is None:
+        return targets
+    if mode == "opaque" and tokens == unprefixed and own_fingerprint(tokens, cwd):
         return targets
     args = tokens[1:]
     flags = [a for a in args if a.startswith("-")]
@@ -1518,7 +1560,7 @@ def check_protected_writes(text: str, cwd: str = "") -> None:
                 "a link to .guardrail.json would give it a second name, from which to rewrite it without going "
                 "through the confirmation. If a copy is needed, use cp without -l/-s. (guardrail: RULES-CORE.md 8)"
             )
-        for target in write_targets(segment):
+        for target in write_targets(segment, cwd):
             if empty_operand(target):
                 continue
             # Also where it leads: `note.json` can be a link to .guardrail.json.
