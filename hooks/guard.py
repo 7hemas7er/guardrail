@@ -1252,12 +1252,13 @@ def own_fingerprint(tokens: list[str]) -> bool:
     `~/.claude/plugins/marketplaces/` was denied as a modification of the plugins,
     and the scan of a marketplace already on the machine could not be done as written.
 
-    What the hook reads must be what the shell will run, whatever stands earlier in
-    the line (commit review of 2026-12-03):
+    What the hook reads must be what the shell will run (commit reviews of 2026-12-03):
     - the script by its absolute path: a relative one names another file after a `cd`;
     - `python3` by its bare name, not a path to some other program;
-    - with `-I`, so that a PYTHONPATH exported before, or a module in the working
-      directory, cannot put other code in the place of the standard library.
+    - with `-I`, so that a PYTHONPATH of the session, or a module in the working
+      directory, cannot put other code in the place of the standard library;
+    - and, which the caller checks, as the first command of the line the user sees:
+      after a function, an alias or a PATH set earlier, `python3` is no longer Python.
     Everything else errs towards blocking: another script, a link that leads
     elsewhere, a second folder, a flag that makes Python run other code (`-`, `-i`,
     `-m`, `-c`, `-W x`), a prefix in front of the command (`env`, `X=y`).
@@ -1285,8 +1286,11 @@ def own_fingerprint(tokens: list[str]) -> bool:
         return False
 
 
-def write_targets(segment: str) -> list[str]:
-    """The operands the command *writes* to. A read command has none."""
+def write_targets(segment: str, leading: bool = False) -> list[str]:
+    """The operands the command *writes* to. A read command has none.
+
+    `leading`: the segment is the first command of the line the user sees, where
+    nothing before it can have changed what its words mean (see own_fingerprint)."""
     targets = redirect_targets(segment)
     unprefixed = shell_tokens(segment)
     tokens = without_prefixes(unprefixed)
@@ -1295,7 +1299,7 @@ def write_targets(segment: str) -> list[str]:
     mode = WRITER_TARGETS.get(os.path.basename(tokens[0]))
     if mode is None:
         return targets
-    if mode == "opaque" and tokens == unprefixed and own_fingerprint(tokens):
+    if leading and mode == "opaque" and tokens == unprefixed and own_fingerprint(tokens):
         return targets
     args = tokens[1:]
     flags = [a for a in args if a.startswith("-")]
@@ -1595,7 +1599,7 @@ def judge_write_target(target: str, cwd: str) -> None:
     protected_change(match)
 
 
-def check_protected_writes(text: str, cwd: str = "") -> None:
+def check_protected_writes(text: str, cwd: str = "", top: bool = False) -> None:
     """Writes and removals of the files that govern guardrail and Claude Code.
 
     The segments are two series. First those of shell_segments, which cuts at every `;`,
@@ -1603,9 +1607,17 @@ def check_protected_writes(text: str, cwd: str = "") -> None:
     `tee "; x" .guardrail.json` the blind cut leaves `x" .guardrail.json`, without a
     command, and tee's write disappears. An extra series can only add
     confirmations and blocks, never remove them.
+
+    `top`: `text` is the command line itself, not the payload of a `bash -c` or a
+    launched script. Only there the first command of each series is `leading`.
     """
     text = judge_inline_code(text)
-    for segment in shell_segments(text) + (real_segments(text) or []):
+    blind = shell_segments(text)
+    real = real_segments(text) or []
+    first_real = next((i for i, s in enumerate(real) if s.strip()), -1)
+    series = [(s, top and i == 0) for i, s in enumerate(blind)]
+    series += [(s, top and i == first_real) for i, s in enumerate(real)]
+    for segment, leading in series:
         removed = None
         for raw in removed_paths(segment):
             if empty_operand(raw):
@@ -1631,7 +1643,7 @@ def check_protected_writes(text: str, cwd: str = "") -> None:
                 "a link to .guardrail.json would give it a second name, from which to rewrite it without going "
                 "through the confirmation. If a copy is needed, use cp without -l/-s. (guardrail: RULES-CORE.md 8)"
             )
-        for target in write_targets(segment):
+        for target in write_targets(segment, leading):
             judge_write_target(target, cwd)
     for target in unsegmented_redirect_targets(text):
         judge_write_target(target, cwd)
@@ -2724,7 +2736,7 @@ def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0, inherited:
     # beyond MAX_DEPTH it judged nothing, and everything is read from here.
     check_rm(text, checked_payload_spans(text) if depth < MAX_DEPTH else None, inherited)
     check_secret_reads(text)
-    check_protected_writes(text, cwd)
+    check_protected_writes(text, cwd, top=depth == 0)
 
     # System destruction or supply chain
     if re.search(r"\bsudo\s+rm\b", text):
@@ -3452,7 +3464,7 @@ def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0) -> None:
     .guardrail.json; also inside `bash -c "…"` and in the launched scripts."""
     text = backticks_to_substitutions(strip_inert_heredocs(strip_data_heredocs(re.sub(r"\\\n", " ", cmd))))
     text = quiet_quoted_arguments(text)
-    check_protected_writes(text, cwd)
+    check_protected_writes(text, cwd, top=depth == 0)
     if depth >= MAX_DEPTH:
         return
     for payload in inline_shell_payloads(text):

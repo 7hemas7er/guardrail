@@ -24,8 +24,9 @@ python3 -I "${CLAUDE_PLUGIN_ROOT}/hooks/extensions.py" fingerprint <folder>
 ```
 
 Written exactly like this (`-I`, the script by this absolute path, one folder)
-the hook knows the command only reads, also when the folder is under
-`~/.claude/plugins/`. In any other form it treats that folder as a write target.
+and as the first command of the line, the hook knows the command only reads,
+also when the folder is under `~/.claude/plugins/`. In any other form, or after
+another command, it treats that folder as a write target.
 
 ## 0. Without arguments: the state of this machine
 
