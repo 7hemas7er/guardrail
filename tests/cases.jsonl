@@ -717,3 +717,34 @@
 {"name": "own fingerprint under env: no exemption", "tool_name": "Bash", "tool_input": {"command": "env PYTHONPATH=/tmp/claude/x python3 hooks/extensions.py fingerprint ~/.claude/plugins/marketplaces/m"}, "expect": "deny"}
 {"name": "node given the own script: not the interpreter that runs it", "tool_name": "Bash", "tool_input": {"command": "node hooks/extensions.py fingerprint ~/.claude/plugins/marketplaces/m"}, "expect": "deny"}
 {"name": "tee with the own fingerprint between quotes: tee still writes to the plugins", "tool_name": "Bash", "tool_input": {"command": "tee \"; python3 hooks/extensions.py fingerprint \" ~/.claude/plugins/marketplaces/m/x"}, "expect": "deny"}
+{"name": "probe 2026-12-03: >| onto the plugin code writes", "tool_name": "Bash", "tool_input": {"command": "echo x >| ~/.claude/plugins/y"}, "expect": "deny"}
+{"name": "probe 2026-12-03: >| glued to its target", "tool_name": "Bash", "tool_input": {"command": "echo x >|~/.claude/plugins/y"}, "expect": "deny"}
+{"name": "probe 2026-12-03: 1>| onto the hooks", "tool_name": "Bash", "tool_input": {"command": "echo x 1>| ~/.claude/hooks/y"}, "expect": "deny"}
+{"name": "probe 2026-12-03: >& with a file writes stdout and stderr there", "tool_name": "Bash", "tool_input": {"command": "echo x >& ~/.claude/plugins/y"}, "expect": "deny"}
+{"name": "probe 2026-12-03: >& glued to its target", "tool_name": "Bash", "tool_input": {"command": "echo x >&~/.claude/hooks/y"}, "expect": "deny"}
+{"name": "probe 2026-12-03: a redirection glued to the word before it", "tool_name": "Bash", "tool_input": {"command": "echo x>~/.claude/plugins/y"}, "expect": "deny"}
+{"name": "probe 2026-12-03: >| glued on both sides", "tool_name": "Bash", "tool_input": {"command": "echo x>|~/.claude/plugins/y"}, "expect": "deny"}
+{"name": "probe 2026-12-03: <> opens the plugin code for writing too", "tool_name": "Bash", "tool_input": {"command": "echo x 1<> ~/.claude/plugins/y"}, "expect": "deny"}
+{"name": "probe 2026-12-03: >| onto the plugin code followed by 2>&1", "tool_name": "Bash", "tool_input": {"command": "echo x >| ~/.claude/plugins/y 2>&1"}, "expect": "deny"}
+{"name": "probe 2026-12-03: >| onto a quoted plugin path", "tool_name": "Bash", "tool_input": {"command": "echo x >| '/home/u/.claude/plugins/y'"}, "expect": "deny"}
+{"name": "probe 2026-12-03: >| onto a plugin path under $HOME", "tool_name": "Bash", "tool_input": {"command": "echo x >| \"$HOME/.claude/plugins/y\""}, "expect": "deny"}
+{"name": "probe 2026-12-03: >| onto the plugin code between other commands", "tool_name": "Bash", "tool_input": {"command": "ls; echo x >| ~/.claude/plugins/y; ls"}, "expect": "deny"}
+{"name": "probe 2026-12-03: >| onto the hooks inside bash -c", "tool_name": "Bash", "tool_input": {"command": "bash -c \"echo x >| ~/.claude/hooks/y\""}, "expect": "deny"}
+{"name": "probe 2026-12-03: own fingerprint sent with >| into the plugins", "tool_name": "Bash", "tool_input": {"command": "python3 hooks/extensions.py fingerprint ~/.claude/plugins/marketplaces/m >| ~/.claude/plugins/y"}, "expect": "deny"}
+{"name": "probe 2026-12-03: >& between quotes naming the plugin code errs towards blocking, like >", "tool_name": "Bash", "tool_input": {"command": "echo 'see: echo x >& ~/.claude/plugins/y' | wc -c"}, "expect": "deny"}
+{"name": "> between quotes naming the plugin code errs towards blocking", "tool_name": "Bash", "tool_input": {"command": "echo 'see: echo x > ~/.claude/plugins/y' | wc -c"}, "expect": "deny"}
+{"name": "probe 2026-12-03: >| onto .guardrail.json asks", "tool_name": "Bash", "tool_input": {"command": "echo x >| .guardrail.json"}, "expect": "ask"}
+{"name": "probe 2026-12-03: >& onto .guardrail.json asks", "tool_name": "Bash", "tool_input": {"command": "echo x >& .guardrail.json"}, "expect": "ask"}
+{"name": "probe 2026-12-03: a glued redirection onto .guardrail.json asks", "tool_name": "Bash", "tool_input": {"command": "echo x>.guardrail.json"}, "expect": "ask"}
+{"name": "probe 2026-12-03: >| onto a secret file asks", "tool_name": "Bash", "tool_input": {"command": "echo X=1 >| .env"}, "expect": "ask"}
+{"name": "probe 2026-12-03: >& onto a secret file asks", "tool_name": "Bash", "tool_input": {"command": "echo X=1 >& .env"}, "expect": "ask"}
+{"name": "probe 2026-12-03: a glued redirection onto a secret file asks", "tool_name": "Bash", "tool_input": {"command": "echo X=1>.env.local"}, "expect": "ask"}
+{"name": ">| onto a secret template: ok", "tool_name": "Bash", "tool_input": {"command": "echo X= >| .env.example"}, "expect": "allow"}
+{"name": "2>&1 before a pipe: a file descriptor, ok", "tool_name": "Bash", "tool_input": {"command": "ls 2>&1 | head"}, "expect": "allow"}
+{"name": ">&2 and 2>&-: file descriptors, ok", "tool_name": "Bash", "tool_input": {"command": "ls >&2; ls 2>&-"}, "expect": "allow"}
+{"name": ">| and >& onto a temporary file: ok", "tool_name": "Bash", "tool_input": {"command": "ls >| /tmp/claude/out.txt; ls >& /tmp/claude/err.txt"}, "expect": "allow"}
+{"name": "reading the plugins with >&2 and 2>&1: ok", "tool_name": "Bash", "tool_input": {"command": "ls ~/.claude/plugins >&2; ls ~/.claude/plugins 2>&1 | head -3"}, "expect": "allow"}
+{"name": "cat from the plugin code with >| elsewhere: reads", "tool_name": "Bash", "tool_input": {"command": "cat ~/.claude/plugins/cache/m/p/1.0/hooks/guard.py >| /tmp/claude/guard.py"}, "expect": "allow"}
+{"name": "grep for >| with a plugin path in the pattern: text", "tool_name": "Bash", "tool_input": {"command": "grep -c \"x >| ~/.claude/plugins/y\" notes.txt"}, "expect": "allow"}
+{"name": "an arrow between quotes before a protected path is not a redirection", "tool_name": "Bash", "tool_input": {"command": "echo \"hooks -> .claude/hooks, settings => ~/.claude/settings.json\" | wc -c"}, "expect": "allow"}
+{"name": "an arrow in a commit message before a protected path is not a redirection", "tool_name": "Bash", "tool_input": {"command": "git commit -m \"docs: say that the notes moved (docs->.claude/rules)\""}, "expect": "allow"}

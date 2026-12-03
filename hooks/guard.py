@@ -1067,11 +1067,15 @@ CODE_FLAG = re.compile(r"-[ep]+|--eval|--print|-[a-zA-Z]*c")
 SHELL_PUNCTUATION = frozenset("();<>|&")
 
 
-def real_segments(text: str) -> list[str] | None:
+def real_segments(text: str, whole: bool = False) -> list[str] | None:
     """The segments of `text` split by the *real* separators: `;`, `|`, `&`, `(`, `)` or
     newline outside quotes, escapes and comments. Inside a segment, quoted or escaped
     punctuation (`";"`, `\\>`) becomes `_`, so that nobody later mistakes it for an
     operator: shlex in posix mode strips the quotes, and `";"` would become `;` again.
+
+    With `whole` the line is not split: one segment, in which the only punctuation
+    left is the real one. It is for whoever must read an operator that contains a
+    separator, like `>|` and `>&`.
 
     A `\\` outside quotes takes the following character with it, newline included:
     `bash -s \\` newline `python3` is a single command, bash. A `#` at the start of
@@ -1087,8 +1091,12 @@ def real_segments(text: str) -> list[str] | None:
         c = text[i]
         if state == "#":
             if c == "\n":
-                segments.append("".join(current))
-                state, current = "", []
+                state = ""
+                if whole:
+                    current.append(c)
+                else:
+                    segments.append("".join(current))
+                    current = []
             i += 1
             continue
         if state == "'":
@@ -1114,7 +1122,7 @@ def real_segments(text: str) -> list[str] | None:
             current.append(c)
         elif c == "#" and (not current or current[-1] in " \t"):
             state = "#"
-        elif c in ";|&()\n":
+        elif c in ";|&()\n" and not whole:
             segments.append("".join(current))
             current = []
         else:
@@ -1177,6 +1185,33 @@ def shell_segments(text: str) -> list[str]:
 
 def redirect_targets(segment: str) -> list[str]:
     return [m.group("target") for m in REDIRECT.finditer(segment)]
+
+
+# The redirections the segments do not show. Found on 2026-12-03, probing the hook:
+# `echo x >| ~/.claude/hooks/y`, `>& file`, `x>file` and `1<> file` all wrote to a
+# protected path unseen, while `> file` and `&> file` were blocked.
+#   CUT_REDIRECT  `>|` (overwrite despite noclobber) and `>&` (stdout and stderr to a
+#                 file): the cut at `|` and `&` leaves the operator in one segment and
+#                 its target in the next. Read on the whole line, quotes included,
+#                 like the segments are.
+#   ANY_REDIRECT  every form, also glued to the word before it (`x>file`) and `<>`
+#                 (opens for reading *and* writing). REDIRECT wants a space in front
+#                 because inside quotes `->` and `=>` are arrows; this one is read
+#                 only where the quoted punctuation is already gone (real_segments).
+# A file descriptor (`2>&1`, `>&-`) comes out as a target too: it names no file
+# anyone protects.
+CUT_REDIRECT = re.compile(r">[|&]\s*(?P<target>[^\s;&|<>()]+)")
+ANY_REDIRECT = re.compile(r"(?:<>|>>?)[|&]?\s*(?P<target>[^\s;&|<>()]+)")
+
+
+def unsegmented_redirect_targets(text: str) -> list[str]:
+    """The targets of the redirections of the whole line that `redirect_targets`
+    cannot see segment by segment. They only add targets: none is taken away."""
+    targets = [m.group("target") for m in CUT_REDIRECT.finditer(text)]
+    whole = real_segments(text, whole=True)
+    if whole:
+        targets += [m.group("target") for m in ANY_REDIRECT.finditer(whole[0])]
+    return targets
 
 
 def shell_tokens(segment: str) -> list[str]:
@@ -1322,7 +1357,8 @@ def check_secret_reads(text: str) -> None:
     `sed -i 's/mint(a, HEALERS.key, 0.0)/mint(a, HEALERS.key)/' tests/test_baths.py`
     left `HEALERS.key` among the operands, and the edit of a test was denied as the
     read of a private key (2026-11-24 and 2026-11-28)."""
-    for segment in shell_segments(quiet_quoted_arguments(text, SCRIPT_COMMANDS)):
+    text = quiet_quoted_arguments(text, SCRIPT_COMMANDS)
+    for segment in shell_segments(text):
         found = secret_names(file_operands(segment))
         written = secret_names(redirect_targets(segment))
         if not found and not written:
@@ -1343,6 +1379,9 @@ def check_secret_reads(text: str) -> None:
         if written or (found and SHELL_WRITER_CMDS.search(segment)):
             name = (written + found)[0]
             ask(f"shell write to a secret file ({name}). Confirm it is intended and that the file is gitignored.")
+    # After the segments, so that a read (a block) comes before a write (a confirmation).
+    if (written := secret_names(unsegmented_redirect_targets(text))):
+        ask(f"shell write to a secret file ({written[0]}). Confirm it is intended and that the file is gitignored.")
 
 
 def removed_paths(segment: str) -> list[str]:
@@ -1524,6 +1563,29 @@ def judge_inline_code(text: str) -> str:
     return INLINE_CODE.sub(judge, text)
 
 
+def judge_write_target(target: str, cwd: str) -> None:
+    """Blocks or asks if `target`, which a command writes to, is a protected path."""
+    if empty_operand(target):
+        return
+    # Also where it leads: `note.json` can be a link to .guardrail.json.
+    try:
+        real = as_path(target, cwd).resolve()
+    except (OSError, RuntimeError):
+        real = None
+    match = PROTECTED_PATH.search(target)
+    if not match and cwd and real is not None:
+        match = PROTECTED_PATH.search(str(real))
+    if not match:
+        return
+    # The name and where it leads, both: a link in /tmp can lead to the project,
+    # and a project's .guardrail.json can be a link towards /tmp.
+    if real is not None and all(
+        temp_copy(governed_folder(p), cwd) for p in (as_path(target, cwd), real)
+    ):
+        return
+    protected_change(match)
+
+
 def check_protected_writes(text: str, cwd: str = "") -> None:
     """Writes and removals of the files that govern guardrail and Claude Code.
 
@@ -1561,25 +1623,9 @@ def check_protected_writes(text: str, cwd: str = "") -> None:
                 "through the confirmation. If a copy is needed, use cp without -l/-s. (guardrail: RULES-CORE.md 8)"
             )
         for target in write_targets(segment, cwd):
-            if empty_operand(target):
-                continue
-            # Also where it leads: `note.json` can be a link to .guardrail.json.
-            try:
-                real = as_path(target, cwd).resolve()
-            except (OSError, RuntimeError):
-                real = None
-            match = PROTECTED_PATH.search(target)
-            if not match and cwd and real is not None:
-                match = PROTECTED_PATH.search(str(real))
-            if not match:
-                continue
-            # The name and where it leads, both: a link in /tmp can lead to the project,
-            # and a project's .guardrail.json can be a link towards /tmp.
-            if real is not None and all(
-                temp_copy(governed_folder(p), cwd) for p in (as_path(target, cwd), real)
-            ):
-                continue
-            protected_change(match)
+            judge_write_target(target, cwd)
+    for target in unsegmented_redirect_targets(text):
+        judge_write_target(target, cwd)
 
 
 # ---------------------------------------------------------------------------
