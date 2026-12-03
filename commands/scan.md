@@ -20,12 +20,16 @@ The fingerprint is always taken with the hook's own code, so that it is the
 value the hook will compute:
 
 ```
-python3 "${CLAUDE_PLUGIN_ROOT}/hooks/extensions.py" fingerprint <folder>
+python3 -I "${CLAUDE_PLUGIN_ROOT}/hooks/extensions.py" fingerprint <folder>
 ```
+
+Written exactly like this (`-I`, the script by this absolute path, one folder)
+the hook knows the command only reads, also when the folder is under
+`~/.claude/plugins/`. In any other form it treats that folder as a write target.
 
 ## 0. Without arguments: the state of this machine
 
-Run `python3 "${CLAUDE_PLUGIN_ROOT}/hooks/extensions.py" inventory` and report
+Run `python3 -I "${CLAUDE_PLUGIN_ROOT}/hooks/extensions.py" inventory` and report
 the result as a table: user-level skills (`~/.claude/skills`) and installed
 plugins, each as approved, not approved, or without a fingerprint (too large,
 unreadable, a file that is not a regular file, a loop of links). Then list the entries of `allow_extensions` that match nothing

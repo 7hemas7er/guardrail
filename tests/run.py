@@ -78,7 +78,9 @@ def main() -> int:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            case = json.loads(line)
+            # `@ROOT@` stands for this repo, for the cases that must name the hook's
+            # own files by their absolute path, which is another on every machine.
+            case = json.loads(line.replace("@ROOT@", json.dumps(str(ROOT))[1:-1]))
             total += 1
             got, reason, rewritten_input = run_case(case)
             command = (rewritten_input or {}).get("command") if case["tool_name"] == "Bash" else None

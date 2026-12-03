@@ -1128,7 +1128,8 @@ def real_segments(text: str, whole: bool = False) -> list[str] | None:
         else:
             current.append(c)
         i += 1
-    if state:
+    # A comment that the line ends in hides nothing from whoever reads the line whole.
+    if state and not (whole and state == "#"):
         return None
     return segments + ["".join(current)]
 
@@ -1206,12 +1207,14 @@ ANY_REDIRECT = re.compile(r"(?:<>|>>?)[|&]?\s*(?P<target>[^\s;&|<>()]+)")
 
 def unsegmented_redirect_targets(text: str) -> list[str]:
     """The targets of the redirections of the whole line that `redirect_targets`
-    cannot see segment by segment. They only add targets: none is taken away."""
+    cannot see segment by segment. They only add targets: none is taken away.
+
+    A line that ends inside a string or an escape has no reading without its quoted
+    punctuation: it is read as it is written, arrows included. Not reading it at all
+    let `x>file` through again behind an unclosed quote (commit review of 2026-12-03)."""
     targets = [m.group("target") for m in CUT_REDIRECT.finditer(text)]
     whole = real_segments(text, whole=True)
-    if whole:
-        targets += [m.group("target") for m in ANY_REDIRECT.finditer(whole[0])]
-    return targets
+    return targets + [m.group("target") for m in ANY_REDIRECT.finditer(whole[0] if whole else text)]
 
 
 def shell_tokens(segment: str) -> list[str]:
@@ -1240,8 +1243,8 @@ def plugin_data(arg: str) -> bool:
 OWN_FINGERPRINT_FLAGS = {"-I", "-B"}
 
 
-def own_fingerprint(tokens: list[str], cwd: str) -> bool:
-    """`python3 <this plugin's extensions.py> fingerprint <folder>` and nothing else.
+def own_fingerprint(tokens: list[str]) -> bool:
+    """`python3 -I <this plugin's extensions.py> fingerprint <folder>` and nothing else.
 
     It is the command `/guardrail:scan` tells the agent to run, and it only reads the
     folder: the code is the module this hook imports, so it is trusted as much as the
@@ -1249,34 +1252,40 @@ def own_fingerprint(tokens: list[str], cwd: str) -> bool:
     `~/.claude/plugins/marketplaces/` was denied as a modification of the plugins,
     and the scan of a marketplace already on the machine could not be done as written.
 
+    What the hook reads must be what the shell will run, whatever stands earlier in
+    the line (commit review of 2026-12-03):
+    - the script by its absolute path: a relative one names another file after a `cd`;
+    - `python3` by its bare name, not a path to some other program;
+    - with `-I`, so that a PYTHONPATH exported before, or a module in the working
+      directory, cannot put other code in the place of the standard library.
     Everything else errs towards blocking: another script, a link that leads
     elsewhere, a second folder, a flag that makes Python run other code (`-`, `-i`,
-    `-m`, `-c`, `-W x`), a prefix that changes its environment (`env PYTHONPATH=…`).
-    A relative script is read from the session's folder, not from a `cd` earlier in
-    the line.
+    `-m`, `-c`, `-W x`), a prefix in front of the command (`env`, `X=y`).
 
     A last token `2>` is what the cut at `&` leaves of `2>&1`: it is not an operand.
     The targets of the redirections are read elsewhere, and stay targets.
     """
     if tokens and re.fullmatch(r"\d*>>?", tokens[-1]):
         tokens = tokens[:-1]
-    if len(tokens) < 4 or os.path.basename(tokens[0]) not in ("python", "python3"):
+    if len(tokens) < 5 or tokens[0] not in ("python", "python3"):
         return False
     args = tokens[1:]
+    flags = [a for a in args if a.startswith("-")]
     operands = [a for a in args if not a.startswith("-")]
-    if any(a not in OWN_FINGERPRINT_FLAGS for a in args if a.startswith("-")):
+    if "-I" not in flags or any(f not in OWN_FINGERPRINT_FLAGS for f in flags):
         return False
     if len(operands) != 3 or operands[1] != "fingerprint" or args[-3:] != operands:
         return False
-    if any(c in operands[0] for c in "'\"();`$|&<>*?[]{}\\\n"):
+    script = os.path.expanduser(operands[0])
+    if not script.startswith("/") or any(c in script for c in "'\"();`$|&<>*?[]{}\\\n"):
         return False
     try:
-        return as_path(operands[0], cwd).resolve() == Path(extensions.__file__).resolve()
+        return Path(script).resolve() == Path(extensions.__file__).resolve()
     except (OSError, RuntimeError):
         return False
 
 
-def write_targets(segment: str, cwd: str = "") -> list[str]:
+def write_targets(segment: str) -> list[str]:
     """The operands the command *writes* to. A read command has none."""
     targets = redirect_targets(segment)
     unprefixed = shell_tokens(segment)
@@ -1286,7 +1295,7 @@ def write_targets(segment: str, cwd: str = "") -> list[str]:
     mode = WRITER_TARGETS.get(os.path.basename(tokens[0]))
     if mode is None:
         return targets
-    if mode == "opaque" and tokens == unprefixed and own_fingerprint(tokens, cwd):
+    if mode == "opaque" and tokens == unprefixed and own_fingerprint(tokens):
         return targets
     args = tokens[1:]
     flags = [a for a in args if a.startswith("-")]
@@ -1622,7 +1631,7 @@ def check_protected_writes(text: str, cwd: str = "") -> None:
                 "a link to .guardrail.json would give it a second name, from which to rewrite it without going "
                 "through the confirmation. If a copy is needed, use cp without -l/-s. (guardrail: RULES-CORE.md 8)"
             )
-        for target in write_targets(segment, cwd):
+        for target in write_targets(segment):
             judge_write_target(target, cwd)
     for target in unsegmented_redirect_targets(text):
         judge_write_target(target, cwd)
