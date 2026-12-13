@@ -32,6 +32,13 @@ local Docker.
   on in a separate change, after measuring on the test environment.
 - **Scheduler and workers inside the container**: raising the replicas above 1
   runs every scheduled task N times. Check before scaling.
+- **Rotating a secret starts with who uses it.** Before regenerating a key,
+  password or token: list every app and service that reads it, which of the
+  two keys (primary or secondary) each one holds right now, the order of the
+  restarts, and how to go back. Show the list and wait for the user. Rotate
+  the key nobody uses first. On 2026-11-22 the primary Redis key was
+  regenerated while production was still using it: `WRONGPASS` until the
+  secret was updated and the app restarted.
 - **Local containers and volumes**: `docker system prune`, `volume rm`,
   `compose down -v` delete local databases. List what disappears, then
   confirm.
