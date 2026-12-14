@@ -109,14 +109,21 @@ downgraded to a confirmation, as happens instead for an invoked script.
 Quoting is not executing: in `grep "bash -c 'rm -rf'"` the command is `grep`,
 and nothing happens.
 
+A git wrapper whose arguments are truly unknown (`subprocess.run(["git", *a])`,
+`spawn("git", a)` with `a` a parameter) is read as `git` followed by a
+placeholder: a project rule that asks for confirmation on a variable after
+`git` (ARGO does, to catch a hidden `push`) asks for it here too. A name that
+holds only literal lists is read as those lists, nothing more: `const args =
+["status"]; spawn("git", args)` passes.
+
 **Stated limit**: an interpreter that is *not* a shell stays largely out of
-scope. Of code passed as a string (`python3 -c`, `node -e`) the hook looks at
-one thing only: whether it calls APIs that write or launch processes. If not,
+scope. Of code passed as a string (`python3 -c`, `node -e`) the hook looks
+first at whether it calls APIs that write or launch processes. If not,
 the strings it contains are data, and a `node -e` that reads a file under
 `.claude/plugins` does not modify it. If so, a `python3 -c` that names
-`.guardrail.json` or the settings asks for confirmation. In heredocs aimed at
-Python or Node (`python3 - <<'PY'`, `node <<'JS'`, and
-`node -e 'eval(…readFileSync(0…))'` where the body is the program) the hook
+`.guardrail.json` or the settings asks for confirmation. In that code, and in
+heredocs aimed at Python or Node (`python3 - <<'PY'`, `node <<'JS'`, and
+`node -e 'eval(…readFileSync(0…))'` where the body is the program), the hook
 goes deeper: it reads the code, skips comments and strings nobody passes on,
 and the **literal** strings given to `os.system`, `os.popen`,
 `subprocess.*(…, shell=True)`, `subprocess.getoutput`,
@@ -125,15 +132,45 @@ judges as Bash commands, with the same rules, project ones included and with
 the same depth cap: `os.system('rm -rf ~')` counts as `rm -rf ~`. A built
 string (`'rm -rf ' + d`, an f-string, `%s`, `${x}`) counts with a variable
 placeholder in place of what cannot be read, and a variable in a destructive
-command is forbidden. An argument list without a shell
-(`subprocess.run(['git', 'status'])`) launches no shell and stays allowed.
+command is forbidden. An argument list without a shell counts only when its
+program is git or a shell (since 2026-12-14, when a review showed a list
+pushing to main without the confirmation the project asks for):
+`subprocess.run(["git", "push", …])`, `os.execvp`/`os.spawnv` and the like,
+`create_subprocess_exec`, Node's `spawn`/`execFile` are judged as the git
+command they run, with the same placeholder for what cannot be read, and
+`["bash", "-c", "…"]` as the string after `-c`. A list with any other program
+(`subprocess.run(['ls', '-la'])`, `[sys.executable, …]`) stays allowed.
+The list can also reach the launcher through a name: `cmd = ["git", "push", …]`
+and then `subprocess.run(cmd)`, `os.execvp(cmd[0], cmd)`,
+`create_subprocess_exec(*cmd)`, `const args = […]` and `spawn("git", args)`,
+a `for` over literal lists, `[*GIT, "push"]`. Every literal list assigned to
+the name counts, wherever it is in the code, with what the code adds to it
+(`cmd.append("--force")`, `args.push('-f')`, `+=`); a name with no literal list
+(a parameter, the result of a function) is read as before. `args=[…]` as a
+keyword counts like the first argument, a launcher imported or assigned under
+another name (`from subprocess import run as r`, `const { spawn: sp } =
+require(…)`, `sh = os.system`) like the original, and the code of `python3 -c`
+/ `node -e` is found also behind the interpreter's options (`python3 -u -W
+ignore -X dev -c`, `node -r ./setup.js --input-type=module -e`). These four
+shapes were closed on 2026-12-14, in a second round of the same review.
 `eval`/`exec` of a literal are read as code in turn. Out of scope remain: a
-command the code builds without any literal (`os.system(cmd)`), the same
-reading inside `python3 -c "…"` or `node -e '…'` (there only the checks on
-protected paths apply), Ruby, Perl, PHP and R, and a program that confuses the
-reader (a JavaScript regex with a quote inside: if the quotes do not balance
-everything is re-read without skipping anything, but an artfully balanced
-string hides the call). A project can tighten with a rule of its own in
+command the code builds without any literal (`os.system(cmd)`, also when `cmd`
+is a literal string assigned elsewhere), a list whose program is a name
+(`[GIT, "push", …]`) or neither git nor a shell (`["rm", "-rf", …]`, and a
+wrapper in front of git: `["sudo", "git", …]`, `env`, `command`, `timeout`,
+`nice`, `exec`), `["sh", "-c", 'git "$@"', …]`, a list returned by a function
+or built by a comprehension, a JavaScript ternary, an alias of an alias, a list
+joined to a name (`["git"] + args`) or reached in two steps (`b = a`,
+`list(a)`, `d["k"]`, `**kw`), a git subcommand held by a string constant, code
+that reaches the interpreter by pipe, herestring or `printf … |`, more than one
+heredoc on the same line, interpreters other than `python…` and `node` (ipython,
+pypy, bun, deno, tsx, `uv run`, `poetry run`), `-c`/`-e` code that is not a
+literal (`python3 -c "$(cat x.py)"`), the lists in a `.py` or `.js`
+file launched by path (its text is scanned as shell text, see
+deploy-infrastructure.md), Ruby, Perl, PHP and R, and a program
+that confuses the reader (a JavaScript regex with a quote inside: if the quotes
+do not balance everything is re-read without skipping anything, but an
+artfully balanced string hides the call). A project can tighten with a rule of its own in
 `deny_commands` (e.g. `os\.system`), but should know that it applies to
 `python3 -c "…"` and **not** inside a heredoc: there the body is excluded from
 the project regexes on purpose, because a path quoted in a script is not a

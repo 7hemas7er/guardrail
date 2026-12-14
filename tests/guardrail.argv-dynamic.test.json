@@ -1,0 +1,6 @@
+{
+  "_comment": "Fixture for 2026-12-14: a project that confirms a git subcommand written with a variable (the shape of a real project's rule, meant to catch a hidden push). A name that holds only literal lists must not look like a variable to it.",
+  "ask_commands": [
+    "(?:^|[\\s;&|(])git\\s+[^\\s'\\\"\\\\$`-]*[$]"
+  ]
+}

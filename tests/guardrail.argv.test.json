@@ -1,0 +1,4 @@
+{
+  "_comment": "Fixture for the argument-list cases of 2026-12-14: a project that confirms every git push except the plain push of a personal branch (the shape of a real project's rule). A list launched by Python or Node code must meet it as a command typed in Bash would.",
+  "ask_commands": ["(?s)^(?!\\s*git\\s+push\\s+origin\\s+(?:fix|feat)/[A-Za-z0-9][A-Za-z0-9_./-]*\\s*$).*\\bgit\\b.*\\bpush\\b"]
+}

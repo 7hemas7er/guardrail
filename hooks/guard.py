@@ -1059,8 +1059,21 @@ SPAWNS_PROCESS = re.compile(
 # `node -e '…'`, `python3 -c "…"`: the code passed as a string, whole. The
 # regex finds the candidates; whether node or python really are the command is
 # decided by `final_command`, which reads the line with its quotes (see judge_inline_code).
+# Options may come before the flag, also those with their value in the next word:
+# `python3 -u -W ignore -c`, `python3 -X dev -c`, `node -r ./setup.js -e`,
+# `node --require m --input-type=module -e`. Until 2026-12-14 a value read as a
+# word that is no option, and the code after it was never judged. `-m` stays out:
+# after it the `-c` belongs to the module.
+_PY_VALUE_OPTIONS = r"-[WX]|--check-hash-based-pycs"
+_NODE_VALUE_OPTIONS = (
+    r"-[rC]|--require|--import|--loader|--experimental-loader|--conditions|--input-type"
+    r"|--env-file|--title|--disable-warning"
+)
+_OPTION_WORD = r"""-[^\s'"();<>|&]+"""
+_OPTION_VALUE = r"""(?:'[^']*'|"[^"]*"|[^\s'"();<>|&-][^\s'"();<>|&]*)"""
 INLINE_CODE = re.compile(
-    r"\b(?:node\s+(?:-[\w=-]+\s+)*?(?:-[ep]+|--eval|--print)|python[\d.]*\s+(?:-[\w=-]+\s+)*?-[a-zA-Z]*c)"
+    rf"\b(?:node\s+(?:(?:{_NODE_VALUE_OPTIONS})\s+{_OPTION_VALUE}\s+|{_OPTION_WORD}\s+)*?(?:-[ep]+|--eval|--print)"
+    rf"|python[\d.]*\s+(?:(?:{_PY_VALUE_OPTIONS})\s+{_OPTION_VALUE}\s+|{_OPTION_WORD}\s+)*?-[a-zA-Z]*c)"
     r"""\s+(?P<code>'[^']*'|"(?:[^"\\]|\\.)*")"""
 )
 CODE_FLAG = re.compile(r"-[ep]+|--eval|--print|-[a-zA-Z]*c")
@@ -1559,14 +1572,7 @@ def judge_inline_code(text: str) -> str:
         code = m.group("code")
         if code.startswith('"') and ("$(" in code or "`" in code):
             return m.group(0)
-        command = final_command(m.string[: m.start("code")])
-        if (
-            command is None
-            or not re.fullmatch(r"node|python[\d.]*", command[0])
-            or not command[1]
-            or not CODE_FLAG.fullmatch(command[1][-1])
-            or m.string[m.end():m.end() + 1] not in ("", " ", "\t", "\n", ";", "&", "|", ")")
-        ):
+        if inline_interpreter(m) is None:
             return m.group(0)
         if CODE_WRITES.search(code) or SPAWNS_PROCESS.search(code):
             for match in PROTECTED_PATH.finditer(code):
@@ -1574,6 +1580,22 @@ def judge_inline_code(text: str) -> str:
         return m.group(0)[: m.start("code") - m.start()] + "''"
 
     return INLINE_CODE.sub(judge, text)
+
+
+def inline_interpreter(m: re.Match) -> str | None:
+    """The interpreter that runs the code of `m`, an INLINE_CODE match, read with the
+    quotes: `node` or `python…`. None if the command is another one (`tee "; python3
+    -c '" …`) or if the string is not the whole argument of the flag."""
+    command = final_command(m.string[: m.start("code")])
+    if (
+        command is None
+        or not re.fullmatch(r"node|python[\d.]*", command[0])
+        or not command[1]
+        or not CODE_FLAG.fullmatch(command[1][-1])
+        or m.string[m.end():m.end() + 1] not in ("", " ", "\t", "\n", ";", "&", "|", ")")
+    ):
+        return None
+    return command[0]
 
 
 def judge_write_target(target: str, cwd: str) -> None:
@@ -2146,9 +2168,29 @@ _PY_ALWAYS_SHELL = r"system|popen|getoutput|getstatusoutput|create_subprocess_sh
 _PY_WITH_SHELL = r"run|call|check_call|check_output|Popen"
 _JS_ALWAYS_SHELL = r"exec|execSync"
 _JS_WITH_SHELL = r"spawn|spawnSync|execFile|execFileSync"
+# Where a call keeps the program and its arguments when no shell is involved:
+# (position of the program, position of the argument list or None, whether the
+# arguments repeat the program as argv[0], whether they come one per position
+# instead of as a list). `subprocess.run(["git", …])` has it all in the first
+# argument; `os.execvp("git", ["git", …])` and `os.spawnv(mode, path, [argv0, …])`
+# repeat the name; `os.execlp("git", "git", "push")` and
+# `asyncio.create_subprocess_exec("git", "push")` spread the arguments; Node's
+# `spawn("git", ["push"])` passes the arguments alone.
+_ARGV = {
+    False: {
+        **{n: (0, None, False, False) for n in _PY_WITH_SHELL.split("|")},
+        **{n: (0, 1, True, False) for n in ("execv", "execve", "execvp", "execvpe", "posix_spawn", "posix_spawnp")},
+        **{n: (1, 2, True, False) for n in ("spawnv", "spawnve", "spawnvp", "spawnvpe")},
+        **{n: (0, 1, True, True) for n in ("execl", "execle", "execlp", "execlpe")},
+        **{n: (1, 2, True, True) for n in ("spawnl", "spawnle", "spawnlp", "spawnlpe")},
+        "create_subprocess_exec": (0, 1, False, True),
+    },
+    True: {n: (0, 1, False, False) for n in _JS_WITH_SHELL.split("|")},
+}
+_PY_ARGV_ONLY = "|".join(n for n in _ARGV[False] if n not in _PY_WITH_SHELL.split("|"))
 _CALLS = {
     False: re.compile(
-        rf"(?P<n>{_PY_ALWAYS_SHELL}|{_PY_WITH_SHELL}|eval|exec)\s*\("
+        rf"(?P<n>{_PY_ALWAYS_SHELL}|{_PY_WITH_SHELL}|{_PY_ARGV_ONLY}|eval|exec)\s*\("
     ),
     True: re.compile(
         rf"(?P<n>{_JS_ALWAYS_SHELL}|{_JS_WITH_SHELL}|eval)\s*\("
@@ -2158,9 +2200,16 @@ _ALWAYS_SHELL = {
     False: frozenset(_PY_ALWAYS_SHELL.split("|")),
     True: frozenset(_JS_ALWAYS_SHELL.split("|")),
 }
+_WITH_SHELL = {
+    False: frozenset(_PY_WITH_SHELL.split("|")),
+    True: frozenset(_JS_WITH_SHELL.split("|")),
+}
 _SHELL_ON = re.compile(r"\bshell\s*[=:]\s*(?!False\b|false\b|0\b|None\b|null\b|undefined\b)")
 _STRING_PREFIX = re.compile(r"[rRbBfFuU]{1,2}(?=['\"])")
 _DYNAMIC = "$DYNAMIC"
+# An element of an argument list that stands for any number of elements: `*rest`,
+# `...rest`, or what follows the list (`["git", "push"] + extra`).
+_SPLAT = object()
 
 
 class _Unreadable(Exception):
@@ -2188,13 +2237,23 @@ def _string_end(src: str, i: int, js: bool) -> int:
     raise _Unreadable
 
 
-def _call_end(src: str, i: int, js: bool) -> int:
-    """Index of the parenthesis that closes the call opened right before `i`."""
+def _call_end(src: str, i: int, js: bool, comments: bool = False) -> int:
+    """Index of the parenthesis that closes the call opened right before `i`. With
+    `comments` the comments in between are skipped: in a call written over several
+    lines, the apostrophe of `# don't` would open a string that never closes."""
     depth, n = 1, len(src)
     while i < n:
         c = src[i]
         if c in "'\"" or (js and c == "`"):
             i = _string_end(src, i, js)
+            continue
+        if comments and ((c == "#" and not js) or (js and src.startswith("//", i))):
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if comments and js and src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            i = n if j < 0 else j + 2
             continue
         if c in "([{":
             depth += 1
@@ -2272,19 +2331,640 @@ def _first_argument(args: str, js: bool) -> str | None:
     return "".join(parts) if literal else None
 
 
-def launched_commands(src: str, js: bool, depth: int = 0, raw_mode: bool = False) -> list[str]:
-    """The strings that the code `src` (Python if `js` is false, JavaScript if true)
-    passes to a call that runs them as a shell command: `os.system`,
-    `os.popen`, `subprocess.*(…, shell=True)`, `child_process.exec`/`execSync`, and
-    also `eval`/`exec` of a literal, which are code in turn. A list of
-    arguments without a shell (`subprocess.run(['git', 'status'])`) does not launch
-    a shell and does not count. Comments and strings that nobody passes do not count.
+def _without_comments(src: str, js: bool) -> str:
+    """`src` without its comments, strings untouched: a list written over several
+    lines can have a comment between two of its elements."""
+    out: list[str] = []
+    i = start = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c in "'\"" or (js and c == "`"):
+            i = _string_end(src, i, js)
+            continue
+        if (c == "#" and not js) or (js and src.startswith("//", i)):
+            out.append(src[start:i])
+            j = src.find("\n", i)
+            i = start = n if j < 0 else j
+            continue
+        if js and src.startswith("/*", i):
+            out.append(src[start:i] + " ")
+            j = src.find("*/", i + 2)
+            i = start = n if j < 0 else j + 2
+            continue
+        i += 1
+    out.append(src[start:])
+    return "".join(out)
 
-    If the read gets tangled (a string that does not close), the text is reread
-    *without* skipping comments and strings: more false alarms, never a gap."""
+
+def _split_top(src: str, js: bool, i: int = 0, closed: bool = False) -> tuple[list[str], int]:
+    """`src` from `i` cut at the commas outside strings and brackets, the empty pieces
+    dropped (a trailing comma), and the index where the cut ended. With `closed`,
+    `src[i - 1]` opens a bracket and the cut ends at the one that closes it (an
+    unclosed one raises _Unreadable); otherwise at the end of `src`."""
+    parts: list[str] = []
+    depth, start, n = 0, i, len(src)
+    while i < n:
+        c = src[i]
+        if c in "'\"" or (js and c == "`"):
+            i = _string_end(src, i, js)
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if closed and depth < 0:
+                break
+        elif c == "," and depth == 0:
+            parts.append(src[start:i])
+            start = i + 1
+        i += 1
+    else:
+        if closed:
+            raise _Unreadable
+    parts.append(src[start:i])
+    return [p.strip() for p in parts if p.strip()], i
+
+
+def _positional(args: str, js: bool, keyword: str | None = None) -> list[str] | None:
+    """The positional arguments of a call; in Python the keyword ones (`check=True`,
+    `**kw`) are left out. With `keyword`, a call without positional arguments that
+    names it gets its value as the first one: `subprocess.run(cwd=d, args=[…])` is
+    `subprocess.run([…], cwd=d)`. None if they cannot be read."""
+    try:
+        parts, _ = _split_top(args, js)
+    except _Unreadable:
+        return None
+    if js:
+        return parts
+    # `subprocess.run(cmd := […])`: the value is what is passed.
+    parts = [re.sub(r"^[A-Za-z_]\w*\s*:=\s*", "", p) for p in parts]
+    positional = [p for p in parts if not re.match(r"(?:\*\*|[A-Za-z_]\w*\s*=(?!=))", p)]
+    if keyword and not positional:
+        for p in parts:
+            m = re.match(rf"{keyword}\s*=(?!=)\s*", p)
+            if m:
+                return [p[m.end():]]
+    return positional
+
+
+def _list_items(arg: str, js: bool, names: "_Names | None" = None) -> list | None:
+    """The elements of the argument list `arg`, each as _first_argument reads it: the
+    text, with `$DYNAMIC` where it cannot be read, or None if it has no literal at all;
+    `*rest`/`...rest` is _SPLAT, and so is whatever follows the list
+    (`["git", "push"] + extra`). With `names`, `*base` of a name that holds one
+    literal list is that list's elements (`[*base, "push"]`). Python's
+    `shlex.split("…")` and `"…".split()` of a literal are lists too. None if `arg`
+    is not a list. Raises _Unreadable."""
+    if not js:
+        split = None
+        if arg.startswith(("shlex.split(", "split(")) and arg.endswith(")"):
+            opening = arg.index("(") + 1
+            if _call_end(arg, opening, js) == len(arg) - 1:
+                split = _first_argument(arg[opening:-1], js), True
+        elif arg.endswith(".split()"):
+            split = _first_argument(arg[: -len(".split()")], js), False
+        if split is not None:
+            text, posix = split
+            if text is None:
+                return None
+            try:
+                return list(shlex.split(text) if posix else text.split())
+            except ValueError:
+                return text.split()
+    if not arg or arg[0] not in ("[" if js else "[("):
+        return None
+    parts, close = _split_top(arg, js, 1, closed=True)
+    tail = arg[close + 1:].strip()
+    if arg[0] == "(" and len(parts) <= 1 and not arg[1:close].rstrip().endswith(","):
+        # `(…)` without a comma is an expression in parentheses, not a tuple.
+        return _list_items(parts[0], js, names) if parts and not tail else None
+    splat = "..." if js else "*"
+    items: list = []
+    for p in parts:
+        if not p.startswith(splat):
+            items.append(_first_argument(p, js))
+            continue
+        spliced = names.lists_of(p[len(splat):]) if names is not None else None
+        items += spliced[0] if spliced is not None and len(spliced) == 1 else [_SPLAT]
+    return items + [_SPLAT] if tail else items
+
+
+def _shell_word(item, js: bool) -> str:
+    """An element of an argument list as one word of a shell line: what is literal
+    quoted, what cannot be read an unquoted `$DYNAMIC`, as a variable would be."""
+    if not isinstance(item, str):
+        return _DYNAMIC
+    if js:
+        item = re.sub(r"\$\{[^{}]*\}", _DYNAMIC, item)
+    if not item:
+        return "''"
+    return _DYNAMIC.join(shlex.quote(piece) if piece else "" for piece in item.split(_DYNAMIC))
+
+
+def _shell_payload(rest: list) -> str | None:
+    """`["bash", "-c", "…"]`: the string after the option with a `c`, which the shell
+    runs as a command line. None if a script path or an option nobody can read comes
+    first, and if the string has no literal at all: as with `shell=True`, a command
+    built without literals is not judged (see _first_argument)."""
+    skip = False
+    for index, item in enumerate(rest):
+        if skip:
+            skip = False
+            continue
+        if not isinstance(item, str) or _DYNAMIC in item:
+            return None
+        if item in SHELL_OPTIONS_WITH_ARGUMENT:
+            skip = True  # `-o pipefail`: the next element is not the script
+            continue
+        if item.startswith("-") and not item.startswith("--") and "c" in item[1:]:
+            payload = rest[index + 1] if index + 1 < len(rest) else None
+            return payload if isinstance(payload, str) else None
+        if not item.startswith(("-", "+")):
+            return None  # the path of a script
+    return None
+
+
+# --- what a name holds (second round of 2026-12-14) ---------------------------
+#
+# The review that brought in the argument lists found four common shapes that still
+# went unseen: the list in a variable (`cmd = ["git", …]` and then
+# `subprocess.run(cmd)`), `args=[…]` as a keyword, a launcher imported under another
+# name (`from subprocess import run as r`), the options in front of `-c`/`-e` (see
+# INLINE_CODE). What follows resolves the first three, from the text of the same code
+# and only where it is literal.
+
+# Ceiling on the readings of one call: a name assigned many times, a program and a
+# list that both come from names. Beyond it the rest is not judged (each reading is
+# a Bash check, about a millisecond: 64 of them keep the hook well inside its time).
+_MAX_VARIANTS = 64
+_IDENT = {
+    False: r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*",
+    True: r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*",
+}
+# Where the code gives a name a value or adds to it, read on the text with strings and
+# comments blanked (_masked): an assignment (also annotated, `cmd: list[str] = […]`,
+# or `:=`; in JavaScript with or without const/let/var), `+=`, the methods that add
+# elements, a `for` over a literal. A keyword argument (`f(cmd=[…])`) looks like an
+# assignment and counts as one: it can only add readings.
+_SITES = {
+    False: re.compile(
+        rf"\bfor\s+(?P<loop>{_IDENT[False]})\s+in\b"
+        rf"|(?<![\w.])(?P<name>{_IDENT[False]})\s*(?:"
+        r"(?P<assign>(?::\s*(?:typing\.)?(?:list|tuple|List|Tuple|Sequence)\b[^=\n]*)?:?=(?!=))"
+        r"|(?P<plus>\+=)|\.(?P<method>append|extend|insert)\s*\()"
+    ),
+    True: re.compile(
+        rf"\bfor\s*\(\s*(?:const|let|var)\s+(?P<loop>{_IDENT[True]})\s+of\b"
+        rf"|\b(?:const|let|var)\s+(?P<decl>{_IDENT[True]})(?:\s*:[^=;\n]*)?\s*=(?![=>])"
+        rf"|(?<![\w$.])(?P<name>{_IDENT[True]})\s*(?:(?P<assign>=(?![=>]))|(?P<plus>\+=)"
+        r"|\.(?P<method>push|unshift|splice)\s*\()"
+    ),
+}
+# A name in the place of a list: `cmd`; `cmd[1:]`/`cmd.slice(1)`, the list without
+# its first element; `cmd[0]`, the program (`os.execvp(cmd[0], cmd)`).
+_REF = {
+    False: re.compile(rf"(?P<name>{_IDENT[False]})\s*(?:(?P<tail>\[\s*1\s*:\s*\])|(?P<head>\[\s*0\s*\]))?"),
+    True: re.compile(rf"(?P<name>{_IDENT[True]})\s*(?:(?P<tail>\.slice\(\s*1\s*\))|(?P<head>\[\s*0\s*\]))?"),
+}
+_STRUCTURE = re.compile(r"[()\[\]{}\n;,:\\]")
+_CALL_NAME = re.compile(r"(?P<n>[A-Za-z_$][\w$]*)\s*\(")
+_MASK_STOP = {False: re.compile(r"[\"'#]"), True: re.compile(r"[\"'`]|//|/\*")}
+_LAUNCHERS = {
+    False: frozenset(f"{_PY_ALWAYS_SHELL}|{_PY_WITH_SHELL}|{_PY_ARGV_ONLY}|eval|exec".split("|")),
+    True: frozenset(f"{_JS_ALWAYS_SHELL}|{_JS_WITH_SHELL}|eval".split("|")),
+}
+# A launcher imported under another name: `from subprocess import run as r, Popen as P`
+# (also in parentheses over several lines), `const { spawn: sp } = require(…)`,
+# `import { execSync as sh } from …`. Read on the raw text: an alias found in a
+# string or a comment only makes one more call recognized.
+_RENAMING_IMPORT = {
+    False: re.compile(r"\bfrom\s+[\w.]+\s+import\s+(?P<list>\([^)]*\)|[^\n;]*)"),
+    True: re.compile(r"(?:(?:\b(?:const|let|var)|,)\s*\{(?P<list>[^{}]*)\}\s*=|\bimport\s*\{(?P<list2>[^{}]*)\}\s*from\b)"),
+}
+_RENAMED = {
+    False: re.compile(r"([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)"),
+    True: re.compile(r"([A-Za-z_$][\w$]*)(?:\s*:\s*|\s+as\s+)([A-Za-z_$][\w$]*)"),
+}
+# …or by assignment: `sh = os.system`, `git = subprocess.check_call`,
+# `const sp = require('child_process').spawn`, `const run = util.promisify(cp.exec)`.
+_RENAMING_ASSIGNMENT = {
+    js: re.compile(
+        r"(?<![\w$.])(?P<alias>[A-Za-z_$][\w$]*)\s*=\s*(?:(?:[\w$]+\.)*promisify\s*\(\s*)?"
+        rf"(?:[\w$]+(?:\([^()\n]*\))?\.)*(?P<orig>{'|'.join(sorted(names))})(?![\w$])(?!\s*[(.])"
+    )
+    for js, names in _LAUNCHERS.items()
+}
+
+
+def _masked(src: str, js: bool) -> tuple[str, str]:
+    """`src` twice, at the same length: with strings and comments blanked, where the
+    structure of the code is read, and with only the comments blanked, where the
+    values are. A string that does not close leaves the rest as it is."""
+    code: list[str] = []
+    plain: list[str] = []
+    pos, n = 0, len(src)
+    stop = _MASK_STOP[js]
+    while True:
+        m = stop.search(src, pos)
+        if m is None:
+            break
+        j = m.start()
+        if src[j] in "'\"`":
+            try:
+                k = _string_end(src, j, js)
+            except _Unreadable:
+                break
+            code.append(src[pos:j] + "~" * (k - j))
+            plain.append(src[pos:k])
+        else:
+            if src.startswith("/*", j):
+                k = src.find("*/", j + 2)
+                k = n if k < 0 else k + 2
+            else:
+                k = src.find("\n", j)
+                k = n if k < 0 else k
+            blank = src[pos:j] + re.sub(r"[^\n]", " ", src[j:k])
+            code.append(blank)
+            plain.append(blank)
+        pos = k
+    code.append(src[pos:])
+    plain.append(src[pos:])
+    return "".join(code), "".join(plain)
+
+
+def _launcher_aliases(src: str, js: bool) -> dict[str, str]:
+    """The other names under which the code `src` calls a launcher, each with the
+    launcher's own name (see _RENAMING_IMPORT, _RENAMING_ASSIGNMENT)."""
+    aliases: dict[str, str] = {}
+    for m in _RENAMING_IMPORT[js].finditer(src):
+        for item in _RENAMED[js].finditer(m.group("list") or m.groupdict().get("list2") or ""):
+            if item.group(1) in _LAUNCHERS[js] and item.group(2) != item.group(1):
+                aliases[item.group(2)] = item.group(1)
+    for m in _RENAMING_ASSIGNMENT[js].finditer(src):
+        if m.group("alias") != m.group("orig"):
+            aliases[m.group("alias")] = m.group("orig")
+    return aliases
+
+
+class _Names:
+    """What the names of the code `src` hold: the aliases of the launchers, and the
+    literal lists bound to a name, read only when a launcher receives that name.
+
+    The lists of a name are all those assigned to it anywhere in the code (also after
+    the call, also in another function: who reads the text does not know which
+    assignment runs, and judges them all), each followed by what the code adds to it
+    (`cmd.append("--force")`, `cmd += […]`, `args.push('-f')`, `cmd = cmd + […]`),
+    with a `$DYNAMIC` where what it adds cannot be read. A name with no literal list
+    (`cmd = build()`, a parameter) gives nothing and is read as before; one that has
+    both gets, beside its literal lists, the reading of before."""
+
+    def __init__(self, src: str, js: bool):
+        self.src, self.js = src, js
+        self.aliases = _launcher_aliases(src, js)
+        self.code = self.plain = ""
+        self._sites: dict[str, list[tuple[str, int, str | None]]] | None = None
+        self._lists: dict[str, list[list] | None] = {}
+
+    def _scan(self) -> dict[str, list[tuple[str, int, str | None]]]:
+        self.code, self.plain = _masked(self.src, self.js)
+        sites: dict[str, list[tuple[str, int, str | None]]] = {}
+        for m in _SITES[self.js].finditer(self.code):
+            groups = m.groupdict()
+            if groups.get("loop"):
+                sites.setdefault(groups["loop"], []).append(("loop", m.end(), None))
+                continue
+            name = groups.get("decl") or groups["name"]
+            kind = "plus" if groups.get("plus") else "method" if groups.get("method") else "assign"
+            sites.setdefault(name, []).append((kind, m.end(), groups.get("method")))
+        return sites
+
+    def _end(self, pos: int, stops: str) -> int:
+        """Where the expression that starts at `pos` ends: at a bracket that closes one
+        opened before it, or at one of `stops` outside brackets."""
+        depth = 0
+        m = _STRUCTURE.search(self.code, pos)
+        while m:
+            c, i = m.group(), m.start()
+            if c == "\\":
+                m = _STRUCTURE.search(self.code, i + 2)  # a line continued
+                continue
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth -= 1
+                if depth < 0:
+                    return i
+            elif depth == 0 and c in stops:
+                return i
+            m = _STRUCTURE.search(self.code, i + 1)
+        return len(self.code)
+
+    def _value(self, pos: int, stops: str) -> str:
+        return self.plain[pos:self._end(pos, stops)].strip()
+
+    def _items(self, text: str) -> list:
+        """The elements of the list `text`, or one _SPLAT if it is not one."""
+        try:
+            items = _list_items(text, self.js, self)
+        except _Unreadable:
+            items = None
+        return [_SPLAT] if items is None else items
+
+    def _added(self, pos: int, method: str) -> list:
+        """What `.append(…)`/`.push(…)` and the like, whose arguments start at `pos`, add."""
+        parts = _positional(self.plain[pos:self._end(pos, "")], self.js)
+        if parts is None:
+            return [_SPLAT]
+        if method == "extend":
+            return self._items(parts[0]) if parts else []
+        parts = parts[1:] if method == "insert" else parts[2:] if method == "splice" else parts
+        return [_SPLAT if p.startswith(("*", "...")) else _first_argument(p, self.js) for p in parts]
+
+    def _loop(self, pos: int) -> tuple[list[list], bool]:
+        """The literal lists a `for` takes one by one (`for cmd in ([…], […]):`), and
+        whether it also takes something else."""
+        value = self._value(pos, "" if self.js else ":\n")
+        if not value or value[0] not in "[(":
+            return [], True
+        try:
+            parts, _ = _split_top(value, self.js, 1, closed=True)
+            lists = [_list_items(part, self.js, self) for part in parts]
+        except _Unreadable:
+            return [], True
+        found = [items for items in lists if items is not None]
+        return found, len(found) < len(lists)
+
+    def lists(self, name: str) -> list[list] | None:
+        """The literal lists `name` holds; None if it has none."""
+        if name in self._lists:
+            return self._lists[name]
+        self._lists[name] = None  # a name defined through itself
+        if self._sites is None:
+            self._sites = self._scan()
+        if name not in self._sites and re.fullmatch(r"(?:self|cls|this)\.[^.]+", name):
+            # `self.cmd` of a class attribute `cmd = […]`, `this.args` of a field.
+            self._lists[name] = self.lists(name.split(".", 1)[1])
+            return self._lists[name]
+        bases: list[list] = []
+        added: list = []
+        opaque = False  # also assigned something that is no literal list
+        for kind, pos, method in self._sites.get(name, ()):
+            if kind == "loop":
+                found, other_values = self._loop(pos)
+                bases += found
+                opaque = opaque or other_values
+            elif kind == "method":
+                added += self._added(pos, method or "")
+            elif kind == "plus":
+                added += self._items(self._value(pos, "\n;"))
+            else:
+                value = self._value(pos, "\n;,")
+                other = re.match(rf"({_IDENT[self.js]})\s*\+\s*", value)
+                if other and other.group(1) == name:
+                    added += self._items(value[other.end():])  # `cmd = cmd + […]`
+                    continue
+                if other:
+                    found = self.lists(other.group(1))
+                    bases += [base + self._items(value[other.end():]) for base in found or ()]
+                    opaque = opaque or found is None
+                    continue
+                try:
+                    items = _list_items(value, self.js, self)
+                except _Unreadable:
+                    items = None
+                if items is None:
+                    opaque = True
+                else:
+                    bases.append(items)
+        if bases and opaque:
+            # `cmd = ["git", "status"]` here, `cmd = build()` there: the second reads
+            # as it did before, an unreadable list (first, so the ceiling never cuts it).
+            bases.insert(0, [_SPLAT])
+        result = [base + added for base in bases[:_MAX_VARIANTS]] or None
+        self._lists[name] = result
+        return result
+
+    def lists_of(self, text: str) -> list[list] | None:
+        """The literal lists the argument `text` stands for, if it names them: `cmd`,
+        `cmd[1:]`, `cmd.slice(1)`."""
+        m = _REF[self.js].fullmatch(text.strip())
+        if m is None or m.group("head"):
+            return None
+        lists = self.lists(m.group("name"))
+        if lists is None:
+            return None
+        return [items[1:] for items in lists] if m.group("tail") else lists
+
+    def programs_of(self, text: str) -> list | None:
+        """The programs the argument `text` stands for, if it is `cmd[0]` of a name
+        that holds literal lists."""
+        m = _REF[self.js].fullmatch(text.strip())
+        if m is None or not m.group("head"):
+            return None
+        lists = self.lists(m.group("name"))
+        return None if lists is None else [items[0] if items else None for items in lists]
+
+    def same_name(self, first: str, second: str) -> bool:
+        """Whether the arguments `first` and `second` both refer to one name (`cmd[0]`, `cmd`)."""
+        a, b = _REF[self.js].fullmatch(first.strip()), _REF[self.js].fullmatch(second.strip())
+        return a is not None and b is not None and a.group("name") == b.group("name")
+
+
+def _argv_line(program, rest: list, js: bool) -> str | None:
+    """The Bash line of `program` with the elements `rest`, when the program is git or
+    a shell (see launched_commands); None otherwise."""
+    if not isinstance(program, str) or _DYNAMIC in program or (js and "${" in program):
+        return None
+    name = program.rsplit("/", 1)[-1]
+    if name == "git":
+        return " ".join([shlex.quote(program)] + [_shell_word(item, js) for item in rest])
+    if name in SHELL_INTERPRETERS:
+        return _shell_payload(rest)
+    return None
+
+
+def _list_readings(arg: str, js: bool, names: _Names | None, unread: bool) -> list[list] | None:
+    """The readings of the argument `arg` as a list: a literal list, and if a `*name`
+    in it holds one literal list also the list with it spliced in; or the lists a name
+    holds (_Names.lists_of). A name that holds only literal lists is read as those
+    lists and nothing else: adding the unreadable reading too made `spawn("git", args)`
+    with `args = ["status"]` a `git $DYNAMIC`, which a project rule on `$` turned into a
+    confirmation for harmless code (2026-12-14). Where the name is also assigned
+    something unreadable, _Names.lists already puts the unreadable reading first.
+    `unread` is kept for the callers' signature and no longer changes the result.
+    None if `arg` is neither a list nor a name that holds one. Raises _Unreadable."""
+    plain = _list_items(arg, js)
+    if plain is not None:
+        if names is None or not any(item is _SPLAT for item in plain):
+            return [plain]
+        spliced = _list_items(arg, js, names)
+        return [plain] if spliced == plain else [spliced, plain]
+    lists = names.lists_of(arg) if names is not None else None
+    if lists is None:
+        return None
+    return lists
+
+
+def _argv_commands(arguments: list[str] | None, js: bool, spec: tuple[int, int | None, bool, bool], names: _Names) -> list[str]:
+    """The commands a call with an argument list launches without a shell, as Bash
+    lines, when the program is git or a shell (see launched_commands): one for each
+    reading, when the list comes from a name assigned more than once. `arguments` are
+    the call's positional ones (_positional)."""
+    program_at, list_at, repeats_name, spread = spec
+    if arguments is None or len(arguments) <= program_at:
+        return []
+    variants: list[tuple[object, list]] = []
+    try:
+        lines = _list_readings(arguments[program_at], js, names if list_at is None else None, False)
+        if lines is not None or list_at is None:
+            # The whole command line in one list: `subprocess.run(["git", …])`,
+            # `subprocess.run(cmd)`.
+            variants = [(line[0] if line else None, line[1:]) for line in lines or ()]
+        else:
+            pairs: list[tuple[object, list]]
+            if spread:
+                # `create_subprocess_exec("git", *args)`, `create_subprocess_exec(*cmd)`.
+                lines = [[]]
+                for argument in arguments[program_at:]:
+                    if argument.startswith("*"):
+                        more = _list_readings(argument[1:].strip(), js, names, True) or [[_SPLAT]]
+                    else:
+                        more = [[_first_argument(argument, js)]]
+                    lines = [line + extra for line in lines for extra in more][:_MAX_VARIANTS]
+                pairs = [(line[0] if line else None, line[1:]) for line in lines]
+            else:
+                given_program = arguments[program_at]
+                programs = names.programs_of(given_program) or [_first_argument(given_program, js)]
+                given = arguments[list_at] if len(arguments) > list_at else None
+                if given is not None:
+                    rests = _list_readings(given, js, names, True)
+                    if rests is None:
+                        # `spawn("git", args)`: arguments nobody can read. An options
+                        # object in their place (`execFile("git", {cwd})`) is no argument.
+                        rests = [[]] if given.startswith("{") or given in ("null", "undefined") else [[_SPLAT]]
+                else:
+                    rests = [[]]
+                if given is not None and names.same_name(given_program, given) and len(rests) == len(programs) + 1:
+                    # `os.execvp(cmd[0], cmd)`: program and list come from the same
+                    # assignment (rests[0] is the unreadable list of _list_readings).
+                    pairs = list(zip(programs, rests[1:]))
+                else:
+                    pairs = [(program, rest) for program in programs for rest in rests]
+            for program, rest in pairs:
+                if repeats_name and rest and rest[0] is not _SPLAT:
+                    rest = rest[1:]
+                variants.append((program, rest))
+    except _Unreadable:
+        return []
+    lines_found = (_argv_line(program, rest, js) for program, rest in variants[:_MAX_VARIANTS])
+    return [line for line in lines_found if line is not None]
+
+
+def _shell_strings(args: str, arguments: list[str] | None, js: bool, names: _Names | None) -> list[str | None]:
+    """The strings a launcher with a shell hands to it: the first argument. In Python,
+    if that is a list, its first element: `/bin/sh -c` runs it, and the others become
+    `$0`, `$1`. In Node `spawn`/`execFile` join the program and the argument list with
+    spaces, and the shell receives the joined line. `arguments` are the positional
+    ones of `args` (_positional); with `names`, given only to the launchers that take
+    a list (`subprocess.*`, `spawn`/`execFile`), a list may come from a name."""
+    before = _first_argument(arguments[0] if arguments else args, js)
+    try:
+        if arguments and not js:
+            lists = _list_readings(arguments[0], js, names, False)
+            if lists is not None:
+                return [items[0] if items and isinstance(items[0], str) else None for items in lists]
+        if arguments and len(arguments) > 1 and js:
+            first = _first_argument(arguments[0], js)
+            lists = _list_readings(arguments[1], js, names, False)
+            if lists is not None and first is not None:
+                joined = [" ".join([first] + [item if isinstance(item, str) else _DYNAMIC for item in items]) for items in lists]
+                # A list from a name adds to the reading of before, the program alone.
+                return joined if _list_items(arguments[1], js) is not None else joined + [before]
+    except _Unreadable:
+        pass
+    return [before]
+
+
+def launched_commands(src: str, js: bool, depth: int = 0, raw_mode: bool = False, names: _Names | None = None) -> list[str]:
+    """The commands that the code `src` (Python if `js` is false, JavaScript if true)
+    launches, as Bash lines, for the same rules as a Bash command.
+
+    The strings it passes to a call that runs them as a shell command: `os.system`,
+    `os.popen`, `subprocess.*(…, shell=True)`, `child_process.exec`/`execSync`, and
+    also `eval`/`exec` of a literal, which are code in turn.
+
+    And, since 2026-12-14, an argument list launched without a shell, but only when
+    the program is git or a shell. In a project whose `ask_commands` confirm every
+    push to main, a review showed that `python3 - <<'PY'` with
+    `subprocess.run(["git", "push", "origin", "HEAD:main"])` pushed with no
+    question asked: a list was never read, and with it went the built-in rules on
+    git (the forced push, the remote branch deleted) and the project's own. The
+    calls are `subprocess.run`/`call`/`check_call`/`check_output`/`Popen`,
+    `os.exec*`, `os.spawn*`, `os.posix_spawn*` and `create_subprocess_exec` in
+    Python, `spawn`/`spawnSync`/`execFile`/`execFileSync` in Node (see _ARGV).
+      - git (`"git"` or a literal path ending in `/git`): the elements are joined
+        into one line, the literal ones quoted with shlex.quote, what cannot be read
+        (a variable, an expression, the `{…}` of an f-string) as an unquoted
+        `$DYNAMIC`, the way a variable stands in a shell line: a project rule that
+        wants a confirmation when a git command contains a `$` sees it. A list read
+        only in part (`["git", "push"] + extra`, `*rest`) ends in `$DYNAMIC`, and
+        one whose arguments cannot be read at all (`spawn("git", args)`) gives
+        `git $DYNAMIC`.
+      - a shell (`bash`, `sh`, `zsh`, `dash`, `ksh`, `ash`, also as a path) with `-c`
+        and a string: that string, which is a Bash command. A string with no literal
+        at all is not judged, as with `shell=True`.
+    Any other program (`ls`, `rm`, `python`, `sys.executable`) is not judged: its
+    arguments are no shell line, and reading them as one would be guessing. The same
+    holds for a program nobody can read (`[GIT, "push"]`). Where a `shell` option
+    may be on (`shell=True`, `shell=sys.platform == "win32"`) both readings count:
+    on Windows a list with `shell=True` is joined into one line.
+
+    A second round on the same day, again from a review, closed the common shapes
+    that still went unseen, with the same criterion (only git and the shells):
+      - the list in a name (_Names): `cmd = ["git", "push", …]` and then
+        `subprocess.run(cmd)`, `Popen(cmd)`, `os.execvp("git", cmd)`,
+        `os.execvp(cmd[0], cmd)`, `create_subprocess_exec(*cmd)`,
+        `spawn("git", args)` and `spawn(cmd[0], cmd.slice(1))` with
+        `const`/`let`/`var args = […]`; also `cmd: list[str] = […]`, a tuple,
+        `shlex.split("…")`, a `for` over literal lists, `[*GIT, "push"]` with
+        `GIT = [...]`, `self.cmd`/`this.args` of an attribute assigned in the code.
+        Every literal list assigned to the name counts, wherever it is; what the code
+        adds (`append`, `extend`, `insert`, `+=`, `push`, `cmd = cmd + […]`) goes at
+        the end, `$DYNAMIC` where it cannot be read. A name only adds readings: the
+        one of before (`git $DYNAMIC` for `spawn("git", args)`) stays. A name without
+        a literal list (a parameter, `cmd = build()`) is read as before, and a list
+        no launcher receives does not count;
+      - `args=` of `subprocess.*` as a keyword, also after the others, with a list,
+        a name or (with `shell=True`) a string;
+      - a launcher under another name (_launcher_aliases): `from subprocess import
+        run as r`, `from os import system as sh`, `const { spawn: sp } =
+        require(…)`, `import { execSync as sh } from …`, `sh = os.system`,
+        `const run = promisify(exec)`;
+      - the options in front of `-c`/`-e` (INLINE_CODE): `python3 -u -W ignore
+        -X dev -c`, `node -r ./setup.js --input-type=module --no-warnings -e`.
+    At most _MAX_VARIANTS readings per call. Still out of scope, stated: code that
+    reaches the interpreter by pipe, herestring or `printf … |`; more than one heredoc
+    on the same line; a wrapper in front of git in the list (`env`, `command`,
+    `sudo`, `timeout`, `nice`, `exec`); `sh -c` that runs `"$@"`; a program from a
+    name (`[GIT, "push"]` with `GIT = "git"`); a command string in a name
+    (`cmd = "git push …"; os.system(cmd)`); a list returned by a function or built
+    by a comprehension, a JavaScript ternary, an alias of an alias, `spawn(...cmd)`;
+    a list joined to a name (`["git"] + args`, `["x"].concat(a)`) or reached in two
+    steps (`b = a`, `list(a)`, `d["k"]`, `**kw`, a tuple assignment `cmd, n = […], 1`),
+    a git subcommand or option held by a string constant (`sub = "push"`);
+    interpreters other than `python…` and `node` (ipython, pypy, bun, deno, tsx,
+    `uv run`, `poetry run`); code of `-c`/`-e` that is not a literal
+    (`python3 -c "$(cat x.py)"`).
+
+    Comments and strings that nobody passes do not count. If the read gets tangled
+    (a string that does not close), the text is reread *without* skipping comments
+    and strings: more false alarms, never a gap."""
     found: list[str] = []
+    seen: set[str] = set()  # the same command twice is judged once
     if depth > MAX_DEPTH:
         return found
+    names = names or _Names(src, js)
     call = _CALLS[js]
     i, n = 0, len(src)
     try:
@@ -2303,38 +2983,75 @@ def launched_commands(src: str, js: bool, depth: int = 0, raw_mode: bool = False
                     end = _string_end(src, i, js)
                     if js and c == "`":
                         for e in re.finditer(r"\$\{([^{}]*)\}", src[i:end]):
-                            found += launched_commands(e.group(1), js, depth + 1, raw_mode)
+                            found += launched_commands(e.group(1), js, depth + 1, raw_mode, names)
                     i = end
                     continue
-            m = call.match(src, i) if (c.isalpha() or c in "_$") and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_$")) else None
+            m = None
+            if (c.isalpha() or c in "_$") and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_$")):
+                m = call.match(src, i)
+                if m is None and names.aliases:
+                    # A launcher under another name (_launcher_aliases).
+                    m = _CALL_NAME.match(src, i)
+                    m = m if m and m.group("n") in names.aliases else None
             if not m:
                 i += 1
                 continue
-            end = _call_end(src, m.end(), js)
+            end = _call_end(src, m.end(), js, comments=not raw_mode)
             args = src[m.end():end]
-            name = m.group("n")
+            if not raw_mode and ("/" if js else "#") in args:
+                args = _without_comments(args, js)
+            name = names.aliases.get(m.group("n"), m.group("n"))
+            commands: list[str | None] = []
             if name == "eval" or (name == "exec" and not js):
                 literal = _first_argument(args, js)
                 if literal is not None:
                     found += launched_commands(literal, js, depth + 1, raw_mode)
-            elif name in _ALWAYS_SHELL[js] or _SHELL_ON.search(args):
-                command = _first_argument(args, js)
-                if command is not None and command.strip():
+            else:
+                # `subprocess.run(args=[…])`: the keyword is the first argument.
+                arguments = _positional(args, js, "args" if not js and name in _WITH_SHELL[js] else None)
+                if name in _ALWAYS_SHELL[js] or (name in _WITH_SHELL[js] and _SHELL_ON.search(args)):
+                    commands += _shell_strings(args, arguments, js, names if name in _WITH_SHELL[js] else None)
+                # Also with a shell: `shell=` may be decided at run time, and on
+                # Windows a list with shell=True is joined into one line.
+                if name in _ARGV[js]:
+                    commands += _argv_commands(arguments, js, _ARGV[js][name], names)
+            for command in commands:
+                if command is not None and command.strip() and command not in seen:
+                    seen.add(command)
                     found.append(command)
             i = m.end()
     except _Unreadable:
-        return launched_commands(src, js, depth, True) if not raw_mode else found
+        return launched_commands(src, js, depth, True, names) if not raw_mode else found
     return found
+
+
+def judge_launched(commands: list[str], config: dict, cwd: str, depth: int) -> None:
+    """Judges the commands some code launches (launched_commands) as Bash commands,
+    one level down. A block stops at once; a confirmation waits for the commands
+    after it, one of which may block."""
+    pending: Decision | None = None
+    for command in commands:
+        try:
+            check_bash(command, config, cwd, depth + 1)
+        except Decision as found:
+            decision = Decision(found.verdict, f"inside a command that the code launches ({command[:70]!r}): {found.reason}")
+            if found.verdict == "deny":
+                raise decision from None
+            pending = pending or decision
+    if pending is not None:
+        raise pending
 
 
 def check_code_in_heredocs(text: str, config: dict, cwd: str, depth: int) -> None:
     """A Python or Node heredoc that passes a literal string to `os.system`,
     `subprocess.*(…, shell=True)`, `child_process.exec`: that string is a shell
-    command, and is judged with the same checks as a Bash command. Also applies
-    if the program comes from the stdin of `python3 -c 'exec(input())'`. With the
-    depth ceiling of `check_inline_shell`."""
+    command, and is judged with the same checks as a Bash command. So is the
+    argument list it launches git or a shell with (see launched_commands). Also
+    applies if the program comes from the stdin of `python3 -c 'exec(input())'`.
+    With the depth ceiling of `check_inline_shell`."""
     if depth >= MAX_DEPTH or "<<" not in text:
         return
+    pending: list[Decision] = []
 
     def look(m: re.Match, receiver: tuple[str, list[str], bool]) -> bool:
         name, args, _ = receiver
@@ -2345,17 +3062,40 @@ def check_code_in_heredocs(text: str, config: dict, cwd: str, depth: int) -> Non
         # With `-c`/`-e` the body is the program only if the code reads it from stdin.
         if code is not None and not READS_STDIN.search(code):
             return False
-        for command in launched_commands(m.group("body"), js):
-            try:
-                check_bash(command, config, cwd, depth + 1)
-            except Decision as found:
-                raise Decision(
-                    found.verdict,
-                    f"inside a command that the code passes to the shell ({command[:70]!r}): {found.reason}",
-                ) from None
+        try:
+            judge_launched(launched_commands(m.group("body"), js), config, cwd, depth)
+        except Decision as found:
+            if found.verdict == "deny":
+                raise
+            pending.append(found)  # a later heredoc may block
         return False
 
     rewrite_heredoc(text, look)
+    if pending:
+        raise pending[0]
+
+
+def check_code_inline(text: str, config: dict, cwd: str, depth: int) -> None:
+    """The code of `python3 -c '…'` and `node -e '…'`: what it launches is judged as in
+    a heredoc (check_code_in_heredocs). Until 2026-12-14 only the protected paths
+    were looked at there (judge_inline_code), and `python3 -c 'import subprocess;
+    subprocess.run(["git", "push", …])'`, like `python3 -c 'import os;
+    os.system("…")'`, launched its command unseen. The bodies of the heredocs aimed
+    at an interpreter are left out: a `python3 -c` inside a Python string is text, and
+    if that code launches it, check_code_in_heredocs judges it, `-c` included."""
+    if depth >= MAX_DEPTH or not INLINE_CODE.search(text):
+        return
+    text = strip_interpreter_heredocs(text)
+    commands: list[str] = []
+    for m in INLINE_CODE.finditer(text):
+        interpreter = inline_interpreter(m)
+        if interpreter is None:
+            continue
+        code = m.group("code")
+        # Between double quotes the shell drops the backslash in front of \ " $ `.
+        code = code[1:-1] if code.startswith("'") else re.sub(r'\\([\\"$`])', r"\1", code[1:-1])
+        commands += launched_commands(code, interpreter == "node")
+    judge_launched(commands, config, cwd, depth)
 
 
 def syntax_only(match: re.Match) -> bool:
@@ -2718,7 +3458,27 @@ def shell_text(cmd: str) -> str:
 
 def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0, inherited: bool = False) -> None:
     text = strip_data_heredocs(re.sub(r"\\\n", " ", cmd))
-    check_code_in_heredocs(text, config, cwd, depth)
+    # What the code of a heredoc or of `-c`/`-e` launches is judged first. A block
+    # stops there; a confirmation waits for the rules on the line, which may block:
+    # `["git", "push", "origin", "--delete", "x"]` asks, and a `git clean -x` after
+    # the heredoc must still be denied (2026-12-14: before, the first confirmation
+    # answered for the whole line).
+    suspended: Decision | None = None
+    for check in (check_code_in_heredocs, check_code_inline):
+        try:
+            check(text, config, cwd, depth)
+        except Decision as found:
+            if found.verdict == "deny":
+                raise
+            suspended = suspended or found
+    check_shell_line(text, config, cwd, depth, inherited)
+    if suspended is not None:
+        raise suspended
+
+
+def check_shell_line(text: str, config: dict, cwd: str, depth: int, inherited: bool) -> None:
+    """The rules of check_bash on the line itself, heredoc bodies stripped as each
+    rule requires."""
     # The project regexes look at the text without the bodies of the heredocs directed
     # to an interpreter: in there a path is quoted, not run. The built-in rules
     # lose them only if that code cannot reach the shell.

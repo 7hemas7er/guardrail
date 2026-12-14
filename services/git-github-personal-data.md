@@ -60,5 +60,13 @@ minors. These rules apply regardless of the repo.
 | GitHub MCP tool that closes, deletes or archives (`state: closed`, `delete_*`) | CONFIRM |
 | GitHub MCP tool that modifies a repo marked production in `prod_patterns` | BLOCK |
 
+The git rows hold, with the project's `deny_commands` and `ask_commands`, also
+for git launched by Python or Node code in a heredoc or in `python3 -c` /
+`node -e`, as a string to a shell or as an argument list
+(`subprocess.run(["git", "push", …])`, `spawn("git", […])`), also when the list
+is held in a variable or the launcher is imported under another name. Since 2026-12-14:
+before, a list pushed to main past a project rule that confirms every push.
+Details and limits in `filesystem-shell-secrets.md`.
+
 The rules on personal data are rules of conduct: no hook can recognize a tax
 code in a query. The agent enforces them, and whoever supervises it.
