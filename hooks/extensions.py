@@ -171,9 +171,13 @@ def _tree_fingerprint(root: Path, deadline: float | None, installed_plugin: bool
         # on the order the filesystem lists entries in.
         kept = []
         for name in sorted(dirs):
-            if name in SKIPPED_DIRS:
-                continue
             full = Path(current) / name
+            # Skipped by name only when it is a real folder: a link called `.git` or
+            # `__pycache__` is not git's store or what a run left behind, it is a way
+            # out of the folder, and it went unseen (found on 2026-12-15 in three
+            # commits a session had made on another machine and never pushed).
+            if name in SKIPPED_DIRS and not full.is_symlink():
+                continue
             if installed_plugin and name == IN_USE_DIR and Path(current) == root and _session_markers(full):
                 continue
             # A link to a folder is listed among the dirs: recorded, never entered.

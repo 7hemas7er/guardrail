@@ -87,6 +87,17 @@ def main() -> int:
         failures += check("fingerprint: git's own store does not count", extensions.tree_fingerprint(one)[0] == first)
         (one / ".git" / "HEAD").unlink()
         (one / ".git").rmdir()
+        # A link under a skipped name is a link like any other: recorded if it stays
+        # inside the folder, and no fingerprint at all if it leaves it.
+        for skipped in (".git", "__pycache__"):
+            (one / skipped).symlink_to(one)
+            failures += check(f"fingerprint: a link named {skipped} is not skipped", extensions.tree_fingerprint(one)[0] != first)
+            (one / skipped).unlink()
+            (one / skipped).symlink_to(tmp)
+            failures += check(f"fingerprint: a link named {skipped} that leaves the folder gets no fingerprint",
+                              extensions.tree_fingerprint(one)[0] is None)
+            (one / skipped).unlink()
+        failures += check("fingerprint: links gone, back to the value", extensions.tree_fingerprint(one)[0] == first)
         # Claude Code's session markers: left out of an installed plugin, at its root only,
         # and only while the folder holds nothing else (2026-12-02: an installed plugin
         # never matched the copy that was scanned).
