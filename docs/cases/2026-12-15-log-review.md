@@ -151,8 +151,8 @@ template or a `command -v`. Three points changed the first version:
 
 ## 7. What the security review of the commit found
 
-An automated review of the commit raised three points, and four more passes on
-the fixes thirteen more. All fixed before release and pinned in `tests/cases.jsonl`
+An automated review of the commit raised three points, and five more passes on
+the fixes sixteen more. All fixed before release and pinned in `tests/cases.jsonl`
 (`commit review 2026-12-15: …`):
 
 - The first version hid from the project rules everything a grep had between
@@ -202,7 +202,11 @@ the fixes thirteen more. All fixed before release and pinned in `tests/cases.jso
   value.
 - `watch >&FOO=1 grep 'a; rm -rf x' f`: the scanner cuts at the `&` of `>&`, and
   the piece that followed read `FOO=1 grep …`. A piece that starts with the
-  target of `>&`, `<&` or `>|` is not a command.
+  target of `>&`, `<&` or `>|` is not a command, also with a line continuation
+  between the two characters.
+- `watch <(true) grep 'a; rm -rf x' f`: the words after the `)` of a process
+  substitution belong to the command before it. On a line with `<(` or `>(`
+  nothing is quieted.
 
 The last passes all came from one choice of this change: reading a grep behind a
 launcher as a grep. Where that reading is not sure, the answer is now the one of

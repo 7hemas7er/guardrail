@@ -2009,7 +2009,10 @@ GIT_VALUE_OPTIONS = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namesp
 # locale strings (`$'a\\'b'` keeps going past the escaped quote), command
 # substitutions (their own quote context), comments (`#'` can rebalance quotes).
 # With any of them in the text nothing is stripped (security review, 2026-11-08).
-UNMODELED_QUOTING = re.compile(r"\$['\"(]|`|(?:^|[\s;&|()])#|<<")
+# Process substitutions too (`<(…)`, `>(…)`): the words after their `)` belong to the
+# command before them, and the scanner would start a command there (security review
+# of the commit, 2026-12-15: `watch <(true) grep 'a; rm -rf x' f`).
+UNMODELED_QUOTING = re.compile(r"\$['\"(]|`|(?:^|[\s;&|()])#|<<|[<>]\(")
 
 
 def quoted_words(text: str) -> list[list[list[tuple[str, int, int, bool]]]] | None:
@@ -2236,7 +2239,12 @@ def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_C
         before = words[0][0][1] - 1 if words else -1
         while before >= 0 and text[before] in " \t":
             before -= 1
-        if before >= 1 and ((text[before] == "&" and text[before - 1] in "<>") or (text[before] == "|" and text[before - 1] == ">")):
+        # Blanks between the two characters too: a line continuation inside `>&` was
+        # made a space before the text got here.
+        operator = before - 1
+        while operator >= 0 and text[operator] in " \t":
+            operator -= 1
+        if operator >= 0 and ((text[before] == "&" and text[operator] in "<>") or (text[before] == "|" and text[operator] == ">")):
             continue
         k = 0
         while k < len(texts) and texts[k] in LEADING_KEYWORDS:
