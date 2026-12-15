@@ -1143,15 +1143,18 @@ def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tup
     return tokens, min(index, n)
 
 
-def without_prefixes(tokens: list[str]) -> list[str]:
+def real_command(tokens: list[str]) -> tuple[list[str], bool]:
     """The real command with its arguments, stripped of what stands before it:
     keywords (`then`, `do`, `{`, `!`), assignments (`FOO=1`, `PATH+=x`) and launchers
     (`sudo -u deploy`, `nice -n 10`, `timeout 60`, `env -i -u HOME`, `flock f`…), each
     with its own options. Empty when there is no command (`FOO=1`, `sudo -v`).
 
-    The result is the tail of `tokens`, except after an option that carries a command
-    line (`env -S '…'`), whose words are returned in its place."""
+    The second value says the command is launched as it is written: no launcher in
+    front of it hands its words to a shell (`watch`) and none had a command line
+    unpacked (`env -S '…'`, `flock -c '…'`). Only then are its words what the
+    program receives, and the result the tail of `tokens`."""
     tokens = list(tokens)
+    plain = True
     index = 0
     while index < len(tokens):
         word = tokens[index]
@@ -1165,8 +1168,18 @@ def without_prefixes(tokens: list[str]) -> list[str]:
         spec = LAUNCHERS.get(name)
         if spec is None or (name == "command" and command_prints(tokens[index + 1:])):
             break
-        tokens, index = after_launcher_options(tokens, index + 1, spec)
-    return tokens[index:]
+        if name in SHELL_STRING_LAUNCHERS:
+            plain = False
+        unpacked, index = after_launcher_options(tokens, index + 1, spec)
+        if unpacked is not tokens:
+            # A new list: a command line was split in place of the options.
+            tokens, plain = unpacked, False
+    return tokens[index:], plain
+
+
+def without_prefixes(tokens: list[str]) -> list[str]:
+    """The real command with its arguments: see `real_command`."""
+    return real_command(tokens)[0]
 IN_PLACE_FLAG = re.compile(r"^--in-place|^-[a-zA-Z]*i")
 # Code (Python, JavaScript) that writes, deletes or moves files. Deliberately
 # broad: a false alarm here only falls back to the cautious behaviour of before.
@@ -2145,6 +2158,14 @@ def grep_pattern_words(args: list[str]) -> set[int]:
     return patterns
 
 
+def redirection_inside(text: str, word: list[tuple[str, int, int, bool]]) -> bool:
+    """An unquoted `<` or `>` in the word, after the operator it may start with."""
+    start = word[0][1]
+    lead = REDIRECTION_WORD.match(text, start) if word[0][0] == "bare" else None
+    after = lead.end() if lead else start
+    return any(kind == "bare" and any(text[i] in "<>" for i in range(max(a, after), b)) for kind, a, b, _ in word)
+
+
 def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_COMMANDS, whole: bool = False) -> str:
     """`text` with the shell punctuation inside the quoted arguments of `commands`
     turned into `_`, so that the rules that cut the line at every `;`, `|` or `)`
@@ -2171,13 +2192,20 @@ def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_C
         k = 0
         while k < len(texts) and texts[k] in LEADING_KEYWORDS:
             k += 1
-        command = without_prefixes(texts[k:])
-        if not command or command[0] not in commands or command != texts[len(texts) - len(command):]:
+        # Not plain: behind `watch`, or behind a line that `env -S` or `flock -c`
+        # carried, the quoted words are a shell string or were split again. In
+        # `env -S '-i watch' grep 'a; rm -rf x' f` the watch is inside the line
+        # (security review of the commit, 2026-12-15).
+        command, plain = real_command(texts[k:])
+        if not command or command[0] not in commands or not plain or command != texts[len(texts) - len(command):]:
             continue
-        if any(os.path.basename(t) in SHELL_STRING_LAUNCHERS for t in texts[k:len(texts) - len(command)]):
+        arguments = words[len(texts) - len(command) + 1:]
+        # `grep x<"secrets/f"`: a redirection glued inside a word makes it two things
+        # to the shell and one here. Nothing of such a grep is taken for a pattern.
+        if whole and any(redirection_inside(text, word) for word in arguments):
             continue
         patterns = grep_pattern_words(command[1:]) if whole else None
-        for at, word in enumerate(words[len(texts) - len(command) + 1:]):
+        for at, word in enumerate(arguments):
             if patterns is not None and at not in patterns:
                 continue
             for kind, a, b, active in word:

@@ -151,9 +151,9 @@ template or a `command -v`. Three points changed the first version:
 
 ## 7. What the security review of the commit found
 
-An automated review of the commit raised three points, and of their fix four
-more. All fixed before release and pinned in `tests/cases.jsonl`
-(`commit review 2026-12-15: …`):
+An automated review of the commit raised three points, of their fix four more,
+and of that fix two more. All fixed before release and pinned in
+`tests/cases.jsonl` (`commit review 2026-12-15: …`):
 
 - The first version hid from the project rules everything a grep had between
   quotes, files included. A rule may forbid reading a file, and
@@ -178,6 +178,14 @@ more. All fixed before release and pinned in `tests/cases.jsonl`
   descriptor duplications, and `>&`, `&>` and `>|` refuse the exception.
 - `env -S '-u X rm .guardrail.json'`: the line of `-S` is more arguments of env,
   options included, not a command. `flock -c` keeps carrying a command.
+- `env -S '-i watch' grep 'a; rm -rf x' f`: the `watch` was inside the line of
+  `-S`, and the check for it read the words as written. A grep keeps its pattern
+  as text only when it is launched as written: no `watch` in front of it, in
+  whatever form, and no command line unpacked by `env -S` or `flock -c`
+  (`real_command`).
+- `grep x<"secrets/prod.yaml"`: a redirection glued inside a word is two things
+  to the shell and was one word here, the pattern. With an unquoted `<` or `>`
+  inside a word nothing of that grep is hidden.
 
 ## What the replay shows that is not a change
 
