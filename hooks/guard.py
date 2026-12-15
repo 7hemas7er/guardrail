@@ -1088,6 +1088,7 @@ def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tup
     they carry and its fixed arguments. If an option carries a command line
     (`env -S 'rm -rf x'`), the line takes the place of the options."""
     short = {v[1] for v in spec.values if len(v) == 2}
+    line_short = {v[1] for v in spec.line if len(v) == 2}
     positionals, options, n = spec.positionals, True, len(tokens)
     while index < n:
         word = tokens[index]
@@ -1107,10 +1108,20 @@ def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tup
                 return line + tokens[index + 1:], 0
             if base in spec.values:
                 index += 1 if equals else 2
-            elif word[1] != "-" and (k := next((x for x, ch in enumerate(word[1:]) if ch in short), None)) is not None:
+            elif word[1] != "-" and (k := next((x for x, ch in enumerate(word[1:]) if ch in short or ch in line_short), None)) is not None:
+                last = k == len(word) - 2
+                if word[k + 1] in line_short:
+                    # `env -iS 'rm -rf x'`, `env -iS'rm -rf x'`: the line rides in a
+                    # cluster of options (security review of the commit, 2026-12-15).
+                    value = (tokens[index + 1] if index + 1 < n else "") if last else word[k + 2:]
+                    try:
+                        line = shlex.split(value)
+                    except ValueError:
+                        line = value.split()
+                    return line + tokens[index + (2 if last else 1):], 0
                 # `-nu deploy`: the last letter with a value takes the next word; if it
                 # is not the last, the value is attached (`-n10`).
-                index += 2 if k == len(word) - 2 else 1
+                index += 2 if last else 1
             else:
                 index += 1
         elif positionals > 0:
@@ -2046,11 +2057,63 @@ LEADING_KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "unti
 QUOTED_PUNCTUATION = frozenset(";&|()<>\n")
 
 
+# The options of grep that take a value, as a letter of a cluster or as a long name.
+# The value of one that is missing here would be taken for the first operand, that is
+# for the pattern: of these, only `-f` and `--exclude-from` name a file.
+GREP_SHORT_VALUES = frozenset("efmABCdD")
+GREP_LONG_VALUES = frozenset({
+    "--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context", "--devices",
+    "--directories", "--include", "--exclude", "--exclude-from", "--exclude-dir", "--label", "--binary-files",
+    "--group-separator",
+})
+
+
+def grep_pattern_words(args: list[str]) -> set[int]:
+    """Which of the raw words after `grep` hold a pattern: the values of `-e` and
+    `--regexp`, or, when the pattern comes from neither `-e` nor `-f`, the first
+    operand. Every other word is an option or a file. A quoted option (`"-e"`) is
+    read as an operand: the error leaves more text in view, not less."""
+    patterns: set[int] = set()
+    operands: list[int] = []
+    from_flag = False
+    options = True
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if options and word == "--":
+            options = False
+        elif options and word.startswith("--"):
+            name, equals, _ = word.partition("=")
+            if name in ("--regexp", "--file"):
+                from_flag = True
+            if name == "--regexp":
+                patterns.add(index if equals else index + 1)
+            if not equals and name in GREP_LONG_VALUES:
+                index += 1
+        elif options and word.startswith("-") and len(word) > 1:
+            for at, letter in enumerate(word[1:], start=1):
+                if letter in GREP_SHORT_VALUES:
+                    attached = at < len(word) - 1
+                    if letter in "ef":
+                        from_flag = True
+                    if letter == "e":
+                        patterns.add(index if attached else index + 1)
+                    if not attached:
+                        index += 1
+                    break
+        else:
+            operands.append(index)
+        index += 1
+    if not from_flag and operands:
+        patterns.add(operands[0])
+    return patterns
+
+
 def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_COMMANDS, whole: bool = False) -> str:
     """`text` with the shell punctuation inside the quoted arguments of `commands`
     turned into `_`, so that the rules that cut the line at every `;`, `|` or `)`
-    stop cutting through a pattern. With `whole`, every character of those
-    arguments: see `project_rules_text`.
+    stop cutting through a pattern. With `whole`, every character, but only of
+    the words that are a pattern of grep: see `project_rules_text`.
 
     In `grep -nE 'curl|sudo|rm -rf /' demo.sh` nothing runs but grep, and yet the
     `|` put `sudo` and `rm` in command position: a confirmation, and a block for
@@ -2077,7 +2140,10 @@ def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_C
             continue
         if any(os.path.basename(t) in SHELL_STRING_LAUNCHERS for t in texts[k:len(texts) - len(command)]):
             continue
-        for word in words[len(texts) - len(command) + 1:]:
+        patterns = grep_pattern_words(command[1:]) if whole else None
+        for at, word in enumerate(words[len(texts) - len(command) + 1:]):
+            if patterns is not None and at not in patterns:
+                continue
             for kind, a, b, active in word:
                 if kind == "bare":
                     for i in range(a + 1, b):
@@ -2096,10 +2162,10 @@ REDEFINES_COMMANDS = re.compile(r"\b(?:alias|function|eval|source|hash|enable)\b
 
 
 def project_rules_text(project_text: str) -> str:
-    """The text `deny_commands` and `ask_commands` are matched against: without what
-    a grep in command position has between quotes.
+    """The text `deny_commands` and `ask_commands` are matched against: without the
+    quoted pattern of a grep in command position.
 
-    A project rule describes a command, and nothing in a grep's quoted arguments runs.
+    A project rule describes a command, and nothing in the pattern of a grep runs.
     Yet `ps -eo args | grep -E "build-and-push|git (rebase|push)"` asked as a push,
     nine times while waiting for builds, and `grep -n -E "…|/promote|/deploy-prod|if:"
     promote-to-production.yml` was denied as a promotion (2026-12-04): 19 of the 166
@@ -2107,9 +2173,12 @@ def project_rules_text(project_text: str) -> str:
     The rules cannot avoid it by themselves: one anchored at the command position
     still meets `\\|git worktree` in a pattern, one that is not meets everything.
 
-    Only for a grep written plainly, on a line the scanner reads whole and that does
-    not redefine commands. `allow_commands` keeps reading the line as written: hiding
-    text from it could only make it match more."""
+    Only the pattern: the files a grep opens, the value of `-f`, of `--include` and
+    of the other options stay in view, quoted or not, because a rule may forbid
+    reading a file (`grep . "secrets/prod.yaml"` prints it; security review of the
+    commit, 2026-12-15). Only for a grep written plainly, on a line the scanner
+    reads whole and that does not redefine commands. `allow_commands` keeps reading
+    the line as written: hiding text from it could only make it match more."""
     if REDEFINES_COMMANDS.search(project_text):
         return project_text
     return quiet_quoted_arguments(project_text, whole=True)
@@ -4428,7 +4497,17 @@ def check_extension_install(cmd: str, cwd: str = "", depth: int = 0, cwd_known: 
             if depth >= MAX_DEPTH:
                 deny("a package runner's -c string nested too deep to be read: it could install an agent extension.")
             check_extension_install(call, cwd, depth + 1, cwd_known)
-        request = extensions.install_request(tokens, cwd, cwd_known)
+        # `--help` with no source installs nothing only where the line shows every
+        # word the installer gets: the first command of the line, with nothing in front
+        # of it, and no substitution anywhere. After `… | xargs` or with a `$(…)` the
+        # source may come from elsewhere (security review of the commit, 2026-12-15).
+        help_only = (
+            depth == 0
+            and segment is segments[0]
+            and tokens == shell_tokens(segment)
+            and not re.search(r"\$\(|`|[<>]\(|\$\{|\$\w", cmd)
+        )
+        request = extensions.install_request(tokens, cwd, cwd_known, help_only)
         if request is None:
             continue
         shown = f"{request.what} from {request.source}" if request.source else request.what

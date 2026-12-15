@@ -68,7 +68,7 @@ What the hook does with it, in every folder, active or not:
 | the same from a local folder whose fingerprint is approved, as the only command | allowed |
 | the same together with other commands (`… && npx skills add ./copy`) | blocked: the folder is checked before the command runs, and what runs first could change it |
 | the same inside a string passed to another shell (`bash -c '…'`, `ssh host '…'`) | blocked: the folder checked is this machine's, and may not be the one that shell installs from. On another machine the user installs it |
-| `npx skills add --help`, `claude plugin install --help`, with no source | allowed: nothing is installed |
+| `npx skills add --help`, `claude plugin install --help`, with no source, as the first command of the line and with no `$…` on it | allowed: nothing is installed |
 | the same from a local folder not approved, or changed since the approval | blocked |
 | `claude plugin install <name>@<marketplace>`, plugin kept inside a marketplace already on disk | allowed if that folder's fingerprint is approved, blocked otherwise |
 | `claude plugin install` of a plugin the marketplace fetches from another repository, or without a marketplace | blocked |

@@ -380,10 +380,12 @@ def runner_calls(tokens: list[str]) -> list[str]:
     return found
 
 
-def install_request(tokens: list[str], cwd: str = "", cwd_known: bool = True) -> Install | None:
+def install_request(tokens: list[str], cwd: str = "", cwd_known: bool = True, help_only: bool = False) -> Install | None:
     """The extension install in a command already split into tokens and stripped of
     `sudo`, `env` and the like; None if the command installs none. `cwd_known` is
-    false after a `cd` whose target could not be read."""
+    false after a `cd` whose target could not be read. `help_only`: the caller has
+    seen that the line shows every word the installer gets, so `--help` without a
+    source is the request for the usage text and not an install."""
     # A duplication of descriptors (`2>&1`, `>&2`, `2>&-`) is left among the tokens by
     # the shell splitter: it is not a word of the command, and read as one it became a
     # second operand or a destination (`git clone <URL> "$d" 2>&1`).
@@ -413,11 +415,11 @@ def install_request(tokens: list[str], cwd: str = "", cwd_known: bool = True) ->
                 if words and words[0] in SKILLS_INSTALL:
                     return Install("package", word, why="the package the runner would execute is built by the shell and cannot be read here, and it is asked to add, install or update something")
                 continue
-            found = _program_install(package_name(word), rest, cwd, cwd_known)
+            found = _program_install(package_name(word), rest, cwd, cwd_known, help_only)
             if found is not None:
                 return found
         return None
-    return _program_install(program, args, cwd, cwd_known)
+    return _program_install(program, args, cwd, cwd_known, help_only)
 
 
 def _verb(words: list[str], verbs: tuple[str, ...] | frozenset[str]) -> int | None:
@@ -442,7 +444,8 @@ def _one_source(what: str, operands: list[str], cwd: str, help_asked: bool = Fal
         # `npx skills add --help` installs nothing: with no source at all the installer
         # has only its usage to print (2026-12-05, denied while reading the options of
         # the installer the scan was about to use). With a source the line stays an
-        # install: what an installer does with both is not for this hook to guess.
+        # install: what an installer does with both is not for this hook to guess. And
+        # the caller grants it only on a line that shows every word (`help_only`).
         return None
     if len(operands) > 1:
         # With an option of unknown arity in between (`add --x ./approved <URL>`) the
@@ -451,12 +454,12 @@ def _one_source(what: str, operands: list[str], cwd: str, help_asked: bool = Fal
     return _source(what, operands[0] if operands else "", cwd)
 
 
-def _program_install(program: str, args: list[str], cwd: str, cwd_known: bool) -> Install | None:
+def _program_install(program: str, args: list[str], cwd: str, cwd_known: bool, help_only: bool = False) -> Install | None:
     if program in SKILLS_PACKAGES:
         words = _positionals(args, frozenset({"--skill", "-s", "--agent", "-a"}))
         if program in VERBLESS_INSTALLERS:
             # `npx add-skill <source>`: no verb, every word is a possible source.
-            return _one_source("skill", words, cwd, _asks_help(args))
+            return _one_source("skill", words, cwd, help_only and _asks_help(args))
         at = _verb(words, SKILLS_INSTALL)
         if at is None:
             return None
@@ -465,7 +468,7 @@ def _program_install(program: str, args: list[str], cwd: str, cwd_known: bool) -
         # A word before the verb is there only through an option of unknown arity, and
         # may be what the installer takes as the source: an operand like the others
         # (commit security review, 2026-12-02).
-        return _one_source("skill", words[:at] + words[at + 1:], cwd, _asks_help(args))
+        return _one_source("skill", words[:at] + words[at + 1:], cwd, help_only and _asks_help(args))
 
     if program in ("claude", "claude-code"):
         words = _positionals(args, CLAUDE_VALUE_FLAGS)
@@ -480,7 +483,7 @@ def _program_install(program: str, args: list[str], cwd: str, cwd_known: bool) -
         if verb in ("install", "i"):
             if len(words) > 1:
                 return Install(f"plugin {' '.join(words)}", " ".join(words), why="more than one operand: which one is the plugin cannot be told here. Install one plugin at a time")
-            if not words and _asks_help(args):
+            if not words and help_only and _asks_help(args):
                 return None
             return _marketplace_plugin(words[0] if words else "")
         if verb == "update":
@@ -490,7 +493,7 @@ def _program_install(program: str, args: list[str], cwd: str, cwd_known: bool) -
             return None
         if words[at] == "update":
             return Install("marketplace update", " ".join(words[at + 1:]), why="an update replaces the marketplace with whatever its repository serves now")
-        return _one_source("marketplace", words[at + 1:], cwd, _asks_help(args))
+        return _one_source("marketplace", words[at + 1:], cwd, help_only and _asks_help(args))
 
     if program == "git" and "clone" in args:
         return _clone(args, cwd, cwd_known)

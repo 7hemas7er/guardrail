@@ -84,14 +84,15 @@ is written, and a rule cannot avoid it by itself: anchored at the command
 position it still meets `\|git worktree`, and not anchored it meets everything.
 
 **Change** (`project_rules_text`): `deny_commands` and `ask_commands` are matched
-against the line without what a grep in command position has between quotes.
-Only for `grep`, `egrep` and `fgrep` written plainly, on a line the scanner reads
-whole (no `$(`, backtick, `$'…'`, comment or heredoc), never inside double quotes
-that carry `$`, and not on a line that could redefine grep (`alias`, `function`,
-`f()`, `PATH=`, `source`, `eval`, `hash`, `enable`). An operand written without
-quotes is still read: `grep -n x scripts/deploy/promote-to-production.sh` matches
-a rule on that script as before. `allow_commands` keeps reading the line as
-written.
+against the line without the quoted pattern of a grep in command position: the
+value of `-e` or `--regexp`, or the first operand when the pattern comes from
+neither `-e` nor `-f`. Only for `grep`, `egrep` and `fgrep` written plainly, on a
+line the scanner reads whole (no `$(`, backtick, `$'…'`, comment or heredoc),
+never inside double quotes that carry `$`, and not on a line that could redefine
+grep (`alias`, `function`, `f()`, `PATH=`, `source`, `eval`, `hash`, `enable`).
+The files a grep opens are still read, quoted or not:
+`grep -n x "scripts/deploy/promote-to-production.sh"` matches a rule on that
+script as before. `allow_commands` keeps reading the line as written.
 
 ## 3. Secrets: templates and public keys
 
@@ -147,6 +148,24 @@ template or a `command -v`. Three points changed the first version:
 - `command -p cat .env` and `sudo -n cat .env` passed (the second with a
   confirmation about sudo): `cat` was taken for the value of the option. They
   are denied as the read of a secret, like `cat .env`.
+
+## 7. What the security review of the commit found
+
+An automated review of the commit raised three points, fixed before release and
+pinned in `tests/cases.jsonl` (`commit review 2026-12-15: …`):
+
+- The first version hid from the project rules everything a grep had between
+  quotes, files included. A rule may forbid reading a file, and
+  `grep . "secrets/prod.yaml"` prints it. Only the pattern is hidden now
+  (`grep_pattern_words`); a quoted file, the value of `-f`, of `--include` and a
+  quoted redirection target stay in view.
+- `env -iS 'rm .guardrail.json'`: the option that carries a command line was
+  recognized only as a word of its own, not inside a cluster of options.
+- `echo acme/skills | xargs npx skills add --help`,
+  `npx skills add --help $(cat src.txt)`: the line shows no source, and the
+  installer may still get one. `--help` without a source counts as the usage text
+  only for the first command of the line, with nothing in front of it and no
+  expansion anywhere on the line.
 
 ## What the replay shows that is not a change
 
