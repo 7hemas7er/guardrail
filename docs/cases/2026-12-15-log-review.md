@@ -134,7 +134,7 @@ call takes 1.2 s, and none of the calls measured takes more than that.
 Besides the replay, the two hooks were run on 11,938 generated lines: 72 things
 that can stand in front of a command, 25 ways to wrap it (`do … done`,
 `then … fi`, `{ …; }`, `( … )`, `$(…)`, `bash -c '…'`, `ssh host '…'`) and 70
-commands the hook judges. 2,197 lines get a stricter outcome. 746 get a looser
+commands the hook judges. 2,197 lines get a stricter outcome. 707 get a looser
 one, and all of them are a quoted grep pattern read as text, a `.env*.example`
 template or a `command -v`. Three points changed the first version:
 
@@ -151,8 +151,8 @@ template or a `command -v`. Three points changed the first version:
 
 ## 7. What the security review of the commit found
 
-An automated review of the commit raised three points, and three more passes on
-the fixes eleven more. All fixed before release and pinned in `tests/cases.jsonl`
+An automated review of the commit raised three points, and four more passes on
+the fixes thirteen more. All fixed before release and pinned in `tests/cases.jsonl`
 (`commit review 2026-12-15: …`):
 
 - The first version hid from the project rules everything a grep had between
@@ -196,6 +196,13 @@ the fixes eleven more. All fixed before release and pinned in `tests/cases.jsonl
   or `$` among the arguments nothing of that grep is hidden.
 - `xargs --max-lines rm .guardrail.json`: `--max-lines` and `--eof` take a value
   only attached with `=`, and `rm` was taken for it.
+- `env -Z watch grep …`: an unknown short option was skipped as one without a
+  value. Every launcher now lists the options known to take none, and any other,
+  short or long, makes the reading unsure. `env -a` and `unshare -w`/`-R` take a
+  value.
+- `watch >&FOO=1 grep 'a; rm -rf x' f`: the scanner cuts at the `&` of `>&`, and
+  the piece that followed read `FOO=1 grep …`. A piece that starts with the
+  target of `>&`, `<&` or `>|` is not a command.
 
 The last passes all came from one choice of this change: reading a grep behind a
 launcher as a grep. Where that reading is not sure, the answer is now the one of

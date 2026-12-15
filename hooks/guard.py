@@ -1022,6 +1022,8 @@ class Launcher(NamedTuple):
     positionals: int = 0  # fixed arguments before the command: the file of flock
     line: frozenset[str] = frozenset()  # options whose value is a command line (env -S, flock -c)
     line_is_arguments: bool = False  # that line is split into more arguments of the launcher (env -S)
+    flags: str = ""  # the short options known to take no value and to leave the command as it is
+    long_flags: frozenset[str] = frozenset()  # the same, with a long name
 
 
 # Commands that only launch the command that follows them: in front of rm they do
@@ -1030,28 +1032,39 @@ class Launcher(NamedTuple):
 # .guardrail.json` took rm for the value of -n and asked only about sudo. It is a
 # list, and a list always has a hole: it covers the forms that are really written.
 # A launcher missing here, in front of rm, hides it.
+# `flags` and `long_flags` are the options known to take no value: with any other,
+# whether the next word is its value cannot be told, and the command found is not
+# trusted to be "launched as written" (see real_command). `sudo -i` and `-s` are
+# left out on purpose: they run the command through a shell.
 LAUNCHERS: dict[str, Launcher] = {
-    "sudo": Launcher(frozenset({"-u", "-g", "-U", "-C", "-D", "-R", "-T", "-p", "-r", "-t", "-h", "--user", "--group", "--chdir", "--prompt", "--host"})),
-    "doas": Launcher(frozenset({"-u", "-C"})),
-    "command": Launcher(),
+    "sudo": Launcher(
+        frozenset({"-u", "-g", "-U", "-C", "-D", "-R", "-T", "-p", "-r", "-t", "-h", "--user", "--group", "--chdir", "--prompt", "--host"}),
+        flags="nEHPSbkK", long_flags=frozenset({"--non-interactive", "--preserve-env", "--set-home", "--stdin"}),
+    ),
+    "doas": Launcher(frozenset({"-u", "-C"}), flags="n"),
+    "command": Launcher(flags="p"),
     "builtin": Launcher(),
-    "env": Launcher(frozenset({"-u", "-C", "--unset", "--chdir"}), line=frozenset({"-S", "--split-string"}), line_is_arguments=True),
-    "exec": Launcher(frozenset({"-a"})),
+    "env": Launcher(
+        frozenset({"-u", "-C", "-a", "--unset", "--chdir", "--argv0"}), line=frozenset({"-S", "--split-string"}), line_is_arguments=True,
+        flags="i0v", long_flags=frozenset({"--ignore-environment", "--null", "--debug"}),
+    ),
+    "exec": Launcher(frozenset({"-a"}), flags="cl"),
     "nohup": Launcher(),
-    "setsid": Launcher(),
-    "time": Launcher(frozenset({"-f", "-o", "--format", "--output"})),
-    "nice": Launcher(frozenset({"-n", "--adjustment"})),
+    "setsid": Launcher(flags="wcf", long_flags=frozenset({"--wait", "--ctty", "--fork"})),
+    "time": Launcher(frozenset({"-f", "-o", "--format", "--output"}), flags="pva", long_flags=frozenset({"--portability", "--verbose", "--append"})),
+    "nice": Launcher(frozenset({"-n", "--adjustment"}), flags="0123456789"),
     "ionice": Launcher(frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"})),
     "stdbuf": Launcher(frozenset({"-i", "-o", "-e", "--input", "--output", "--error"})),
     "flock": Launcher(
         frozenset({"-w", "-E", "--timeout", "--wait", "--conflict-exit-code"}), positionals=1, line=frozenset({"-c", "--command"})
     ),
-    "unshare": Launcher(frozenset({"-S", "-G", "--setuid", "--setgid", "--propagation"})),
+    "unshare": Launcher(frozenset({"-S", "-G", "-w", "-R", "--setuid", "--setgid", "--propagation", "--wd", "--root"})),
     "xargs": Launcher(
         # `--eof` and `--max-lines` are not here: their value is optional and only
         # attached (`--max-lines=2`), so the next word is already the command.
         frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter",
-                   "--max-args", "--max-procs", "--max-chars"})
+                   "--max-args", "--max-procs", "--max-chars"}),
+        flags="0rtx", long_flags=frozenset({"--null", "--no-run-if-empty", "--verbose", "--exit"}),
     ),
     "watch": Launcher(frozenset({"-n", "--interval"})),
     "busybox": Launcher(),
@@ -1065,6 +1078,7 @@ SHELL_STRING_LAUNCHERS = frozenset({"watch"})
 # the pattern as a file. False positive of 2026-09-28.
 DURATION = re.compile(r"\d+(?:\.\d+)?[smhd]?")
 TIMEOUT_VALUE_FLAGS = {"-s", "-k", "--signal", "--kill-after"}
+TIMEOUT_KNOWN_OPTIONS = TIMEOUT_VALUE_FLAGS | {"--preserve-status", "--foreground", "-v", "--verbose"}
 
 
 def after_timeout(tokens: list[str], index: int) -> int:
@@ -1129,6 +1143,8 @@ def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tup
                 index += 1 if equals else 2
             elif word[1] != "-" and (k := next((x for x, ch in enumerate(word[1:]) if ch in short or ch in line_short), None)) is not None:
                 last = k == len(word) - 2
+                if any(ch not in spec.flags for ch in word[1:k + 1]):
+                    sure = False
                 if word[k + 1] in line_short:
                     # `env -iS 'rm -rf x'`, `env -iS'rm -rf x'`: the line rides in a
                     # cluster of options (security review of the commit, 2026-12-15).
@@ -1142,7 +1158,11 @@ def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tup
                 # is not the last, the value is attached (`-n10`).
                 index += 2 if last else 1
             else:
-                if word.startswith("--"):
+                # An option the table does not know, long or short: whether the next
+                # word is its value cannot be told (`env -a watch grep …` launches
+                # grep under the name watch; an unknown one could do the opposite).
+                known = base in spec.long_flags if word.startswith("--") else all(ch in spec.flags for ch in word[1:])
+                if not known:
                     sure = False
                 index += 1
         elif positionals > 0:
@@ -1174,7 +1194,10 @@ def real_command(tokens: list[str]) -> tuple[list[str], bool]:
             continue
         name = os.path.basename(word)
         if name == "timeout":
-            index = after_timeout(tokens, index + 1)
+            start = index + 1
+            index = after_timeout(tokens, start)
+            if any(w.startswith("-") and w.partition("=")[0] not in TIMEOUT_KNOWN_OPTIONS for w in tokens[start:index]):
+                plain = False
             continue
         spec = LAUNCHERS.get(name)
         if spec is None or (name == "command" and command_prints(tokens[index + 1:])):
@@ -2206,6 +2229,15 @@ def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_C
     chars = list(text)
     for words in segments:
         texts = ["".join(text[a:b] for _, a, b, _ in word) for word in words]
+        # The scanner cuts at every `&` and `|`, also at the one that ends `>&`, `<&`
+        # or `>|`: the piece that follows starts with the target of a redirection,
+        # not with a command. `watch >&FOO=1 grep 'a; rm -rf x' f` gave a piece that
+        # read `FOO=1 grep …` (security review of the commit, 2026-12-15).
+        before = words[0][0][1] - 1 if words else -1
+        while before >= 0 and text[before] in " \t":
+            before -= 1
+        if before >= 1 and ((text[before] == "&" and text[before - 1] in "<>") or (text[before] == "|" and text[before - 1] == ">")):
+            continue
         k = 0
         while k < len(texts) and texts[k] in LEADING_KEYWORDS:
             k += 1
