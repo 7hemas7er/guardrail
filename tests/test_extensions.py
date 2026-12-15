@@ -134,6 +134,30 @@ def main() -> int:
         (one / "run.md").unlink()
         (one / "__pycache__" / "hop").unlink()
         (one / "__pycache__").rmdir()
+        # The same folder under a name the check does not know: told by what it is.
+        # A second hard name cannot be given to a folder here, so the list of names is
+        # emptied for one call and the identity alone has to answer.
+        (one / "__pycache__").mkdir()
+        (one / "__pycache__" / "x.pyc").write_text("x", encoding="utf-8")
+        (one / "cache").symlink_to("__pycache__")
+        names, real_walk = extensions.SKIPPED_DIRS, os.walk
+
+        def walk_then_forget(*args, **kwargs):
+            # The walk skips by name; the names are forgotten before the links are judged.
+            for step in real_walk(*args, **kwargs):
+                yield step
+            extensions.SKIPPED_DIRS = frozenset()
+
+        extensions.os.walk = walk_then_forget
+        try:
+            by_identity = extensions.tree_fingerprint(one)
+        finally:
+            extensions.os.walk, extensions.SKIPPED_DIRS = real_walk, names
+        failures += check("fingerprint: a link into a skipped folder is refused by what the folder is, whatever its name",
+                          by_identity[0] is None and "not fingerprinted" in by_identity[1])
+        (one / "cache").unlink()
+        (one / "__pycache__" / "x.pyc").unlink()
+        (one / "__pycache__").rmdir()
         (one / "first.md").symlink_to("SKILL.md")
         direct = extensions.tree_fingerprint(one)[0]
         failures += check("fingerprint: a link straight to a file of the folder is recorded", bool(direct) and direct != first)

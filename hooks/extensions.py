@@ -164,6 +164,16 @@ def _tree_fingerprint(root: Path, deadline: float | None, installed_plugin: bool
         return None, "not a folder"
     entries: list[tuple[str, Path]] = []
     total = 0
+    # The folders the walk leaves out, by what they are and not by how they are
+    # spelled: a link can reach one under another name (the short name NTFS gives
+    # it, another case, another Unicode form), and then leads to content nobody
+    # fingerprinted (security review of the commit, 2026-12-15).
+    left_out: set[tuple[int, int]] = set()
+
+    def leave_out(folder: Path) -> None:
+        info = folder.lstat()
+        left_out.add((info.st_dev, info.st_ino))
+
     # onerror: a subfolder that cannot be listed would otherwise be left out of the
     # fingerprint without a word, and approved content could hide in it.
     for current, dirs, files in os.walk(root, followlinks=False, onerror=_fail):
@@ -177,8 +187,10 @@ def _tree_fingerprint(root: Path, deadline: float | None, installed_plugin: bool
             # out of the folder, and it went unseen (found on 2026-12-15 in three
             # commits a session had made on another machine and never pushed).
             if name in SKIPPED_DIRS and not full.is_symlink():
+                leave_out(full)
                 continue
             if installed_plugin and name == IN_USE_DIR and Path(current) == root and _session_markers(full):
+                leave_out(full)
                 continue
             # A link to a folder is listed among the dirs: recorded, never entered.
             if full.is_symlink():
@@ -211,6 +223,15 @@ def _tree_fingerprint(root: Path, deadline: float | None, installed_plugin: bool
                 inside = tuple(part.casefold() for part in real.relative_to(root).parts) if real != root else ()
                 if any(part in SKIPPED_DIRS for part in inside) or (installed_plugin and inside[:1] == (IN_USE_DIR,)):
                     return None, f"a link leads to content that is not fingerprinted: {relative}"
+                for place in (real, *real.parents):
+                    if place == root or root not in place.parents:
+                        break
+                    try:
+                        info = place.stat()
+                    except OSError:
+                        continue
+                    if (info.st_dev, info.st_ino) in left_out:
+                        return None, f"a link leads to content that is not fingerprinted: {relative}"
                 # One hop only. What is recorded is where the link points, and a link
                 # that reaches its target through another link (`a -> __pycache__/hop`,
                 # `hop -> ../x.sh`) depends on that other one too, which may sit where
