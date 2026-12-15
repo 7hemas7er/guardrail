@@ -134,7 +134,7 @@ call takes 1.2 s, and none of the calls measured takes more than that.
 Besides the replay, the two hooks were run on 11,938 generated lines: 72 things
 that can stand in front of a command, 25 ways to wrap it (`do … done`,
 `then … fi`, `{ …; }`, `( … )`, `$(…)`, `bash -c '…'`, `ssh host '…'`) and 70
-commands the hook judges. 2,195 lines get a stricter outcome. 750 get a looser
+commands the hook judges. 2,197 lines get a stricter outcome. 746 get a looser
 one, and all of them are a quoted grep pattern read as text, a `.env*.example`
 template or a `command -v`. Three points changed the first version:
 
@@ -151,9 +151,9 @@ template or a `command -v`. Three points changed the first version:
 
 ## 7. What the security review of the commit found
 
-An automated review of the commit raised three points, of their fix four more,
-and of that fix two more. All fixed before release and pinned in
-`tests/cases.jsonl` (`commit review 2026-12-15: …`):
+An automated review of the commit raised three points, and three more passes on
+the fixes eleven more. All fixed before release and pinned in `tests/cases.jsonl`
+(`commit review 2026-12-15: …`):
 
 - The first version hid from the project rules everything a grep had between
   quotes, files included. A rule may forbid reading a file, and
@@ -186,6 +186,20 @@ and of that fix two more. All fixed before release and pinned in
 - `grep x<"secrets/prod.yaml"`: a redirection glued inside a word is two things
   to the shell and was one word here, the pattern. With an unquoted `<` or `>`
   inside a word nothing of that grep is hidden.
+- The words in front of a grep are read here as written and by the shell
+  without their quotes: `env -"S" 'watch' grep …`, `env --split-s=watch grep …`
+  (launchers take any unambiguous beginning of a long option),
+  `flock 2>/dev/null /tmp/l grep …`. A grep is read as written only behind plain
+  words, with no long option the table does not know.
+- `grep {'a',"secrets/prod.yaml"}` is a pattern and a file to the shell, and
+  `grep 'x' $o f` has whatever `$o` holds among its options. With an unquoted `{`
+  or `$` among the arguments nothing of that grep is hidden.
+- `xargs --max-lines rm .guardrail.json`: `--max-lines` and `--eof` take a value
+  only attached with `=`, and `rm` was taken for it.
+
+The last passes all came from one choice of this change: reading a grep behind a
+launcher as a grep. Where that reading is not sure, the answer is now the one of
+before: nothing is quieted and nothing is hidden.
 
 ## What the replay shows that is not a change
 

@@ -1048,8 +1048,10 @@ LAUNCHERS: dict[str, Launcher] = {
     ),
     "unshare": Launcher(frozenset({"-S", "-G", "--setuid", "--setgid", "--propagation"})),
     "xargs": Launcher(
-        frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof",
-                   "--max-args", "--max-lines", "--max-procs", "--max-chars"})
+        # `--eof` and `--max-lines` are not here: their value is optional and only
+        # attached (`--max-lines=2`), so the next word is already the command.
+        frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter",
+                   "--max-args", "--max-procs", "--max-chars"})
     ),
     "watch": Launcher(frozenset({"-n", "--interval"})),
     "busybox": Launcher(),
@@ -1084,16 +1086,22 @@ def command_prints(args: list[str]) -> bool:
     return False
 
 
-def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tuple[list[str], int]:
+def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tuple[list[str], int, bool]:
     """The index of the command a launcher launches: after its options, the values
     they carry and its fixed arguments. If an option carries a command line
     (`flock f -c 'rm -rf x'`), the line takes the place of the options. For env the
     line is split into more arguments of env itself (`env -S '-u X rm -rf x'`), and
     its options go on being read from there (security review of the commit,
-    2026-12-15)."""
+    2026-12-15).
+
+    The third value is false when the words were not all read for sure: a line was
+    unpacked, or a long option is not a name this table knows. Launchers take any
+    unambiguous beginning of a long name (`env --split=…` is `--split-string`), and
+    whether an unknown one carries a value cannot be told here."""
     short = {v[1] for v in spec.values if len(v) == 2}
     line_short = {v[1] for v in spec.line if len(v) == 2}
     positionals, options, n = spec.positionals, True, len(tokens)
+    sure = True
 
     def split_line(value: str) -> list[str]:
         try:
@@ -1114,8 +1122,8 @@ def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tup
                     index += 1
                 tokens = split_line(value) + tokens[index + 1:]
                 if not spec.line_is_arguments:
-                    return tokens, 0
-                index, n = 0, len(tokens)
+                    return tokens, 0, False
+                index, n, sure = 0, len(tokens), False
                 continue
             if base in spec.values:
                 index += 1 if equals else 2
@@ -1127,20 +1135,22 @@ def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tup
                     value = (tokens[index + 1] if index + 1 < n else "") if last else word[k + 2:]
                     tokens = split_line(value) + tokens[index + (2 if last else 1):]
                     if not spec.line_is_arguments:
-                        return tokens, 0
-                    index, n = 0, len(tokens)
+                        return tokens, 0, False
+                    index, n, sure = 0, len(tokens), False
                     continue
                 # `-nu deploy`: the last letter with a value takes the next word; if it
                 # is not the last, the value is attached (`-n10`).
                 index += 2 if last else 1
             else:
+                if word.startswith("--"):
+                    sure = False
                 index += 1
         elif positionals > 0:
             positionals -= 1
             index += 1
         else:
             break
-    return tokens, min(index, n)
+    return tokens, min(index, n), sure
 
 
 def real_command(tokens: list[str]) -> tuple[list[str], bool]:
@@ -1150,9 +1160,10 @@ def real_command(tokens: list[str]) -> tuple[list[str], bool]:
     with its own options. Empty when there is no command (`FOO=1`, `sudo -v`).
 
     The second value says the command is launched as it is written: no launcher in
-    front of it hands its words to a shell (`watch`) and none had a command line
-    unpacked (`env -S '…'`, `flock -c '…'`). Only then are its words what the
-    program receives, and the result the tail of `tokens`."""
+    front of it hands its words to a shell (`watch`), none had a command line
+    unpacked (`env -S '…'`, `flock -c '…'`) and none has a long option this table
+    does not know. Only then are its words what the program receives, and the
+    result the tail of `tokens`."""
     tokens = list(tokens)
     plain = True
     index = 0
@@ -1170,10 +1181,8 @@ def real_command(tokens: list[str]) -> tuple[list[str], bool]:
             break
         if name in SHELL_STRING_LAUNCHERS:
             plain = False
-        unpacked, index = after_launcher_options(tokens, index + 1, spec)
-        if unpacked is not tokens:
-            # A new list: a command line was split in place of the options.
-            tokens, plain = unpacked, False
+        tokens, index, sure = after_launcher_options(tokens, index + 1, spec)
+        plain = plain and sure
     return tokens[index:], plain
 
 
@@ -2158,6 +2167,14 @@ def grep_pattern_words(args: list[str]) -> set[int]:
     return patterns
 
 
+PLAIN_FRONT_WORD = re.compile(r"[A-Za-z0-9_./:=+,@%-]+")
+
+
+def expands(text: str, word: list[tuple[str, int, int, bool]]) -> bool:
+    """An unquoted `{` or `$` in the word: the shell makes other words of it."""
+    return any(kind == "bare" and any(c in "{$" for c in text[a:b]) for kind, a, b, _ in word)
+
+
 def redirection_inside(text: str, word: list[tuple[str, int, int, bool]]) -> bool:
     """An unquoted `<` or `>` in the word, after the operator it may start with."""
     start = word[0][1]
@@ -2199,10 +2216,18 @@ def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_C
         command, plain = real_command(texts[k:])
         if not command or command[0] not in commands or not plain or command != texts[len(texts) - len(command):]:
             continue
+        # The words in front of the grep are read here as they are written, quotes
+        # included, and by the shell without them: `env -"S" 'watch' grep …`,
+        # `flock 2>x …`. Only plain words are trusted, and never a `watch` among them.
+        front = texts[k:len(texts) - len(command)]
+        if any(not PLAIN_FRONT_WORD.fullmatch(t) or os.path.basename(t) in SHELL_STRING_LAUNCHERS for t in front):
+            continue
         arguments = words[len(texts) - len(command) + 1:]
-        # `grep x<"secrets/f"`: a redirection glued inside a word makes it two things
-        # to the shell and one here. Nothing of such a grep is taken for a pattern.
-        if whole and any(redirection_inside(text, word) for word in arguments):
+        # What makes one word here two words to the shell, or other words: a
+        # redirection glued inside it (`grep x<"secrets/f"`), a brace expansion
+        # (`grep {'a',"secrets/f"}`), a variable that may hold an option (`$o`).
+        # Nothing of such a grep is taken for a pattern.
+        if whole and any(redirection_inside(text, word) or expands(text, word) for word in arguments):
             continue
         patterns = grep_pattern_words(command[1:]) if whole else None
         for at, word in enumerate(arguments):
