@@ -1020,7 +1020,8 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
 class Launcher(NamedTuple):
     values: frozenset[str] = frozenset()  # options that carry a value (it is not the command)
     positionals: int = 0  # fixed arguments before the command: the file of flock
-    line: frozenset[str] = frozenset()  # options whose value is a command line (env -S)
+    line: frozenset[str] = frozenset()  # options whose value is a command line (env -S, flock -c)
+    line_is_arguments: bool = False  # that line is split into more arguments of the launcher (env -S)
 
 
 # Commands that only launch the command that follows them: in front of rm they do
@@ -1034,7 +1035,7 @@ LAUNCHERS: dict[str, Launcher] = {
     "doas": Launcher(frozenset({"-u", "-C"})),
     "command": Launcher(),
     "builtin": Launcher(),
-    "env": Launcher(frozenset({"-u", "-C", "--unset", "--chdir"}), line=frozenset({"-S", "--split-string"})),
+    "env": Launcher(frozenset({"-u", "-C", "--unset", "--chdir"}), line=frozenset({"-S", "--split-string"}), line_is_arguments=True),
     "exec": Launcher(frozenset({"-a"})),
     "nohup": Launcher(),
     "setsid": Launcher(),
@@ -1086,10 +1087,20 @@ def command_prints(args: list[str]) -> bool:
 def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tuple[list[str], int]:
     """The index of the command a launcher launches: after its options, the values
     they carry and its fixed arguments. If an option carries a command line
-    (`env -S 'rm -rf x'`), the line takes the place of the options."""
+    (`flock f -c 'rm -rf x'`), the line takes the place of the options. For env the
+    line is split into more arguments of env itself (`env -S '-u X rm -rf x'`), and
+    its options go on being read from there (security review of the commit,
+    2026-12-15)."""
     short = {v[1] for v in spec.values if len(v) == 2}
     line_short = {v[1] for v in spec.line if len(v) == 2}
     positionals, options, n = spec.positionals, True, len(tokens)
+
+    def split_line(value: str) -> list[str]:
+        try:
+            return shlex.split(value)
+        except ValueError:
+            return value.split()
+
     while index < n:
         word = tokens[index]
         if options and word == "--":
@@ -1101,11 +1112,11 @@ def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tup
                 if not equals:
                     value = tokens[index + 1] if index + 1 < n else ""
                     index += 1
-                try:
-                    line = shlex.split(value)
-                except ValueError:
-                    line = value.split()
-                return line + tokens[index + 1:], 0
+                tokens = split_line(value) + tokens[index + 1:]
+                if not spec.line_is_arguments:
+                    return tokens, 0
+                index, n = 0, len(tokens)
+                continue
             if base in spec.values:
                 index += 1 if equals else 2
             elif word[1] != "-" and (k := next((x for x, ch in enumerate(word[1:]) if ch in short or ch in line_short), None)) is not None:
@@ -1114,11 +1125,11 @@ def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tup
                     # `env -iS 'rm -rf x'`, `env -iS'rm -rf x'`: the line rides in a
                     # cluster of options (security review of the commit, 2026-12-15).
                     value = (tokens[index + 1] if index + 1 < n else "") if last else word[k + 2:]
-                    try:
-                        line = shlex.split(value)
-                    except ValueError:
-                        line = value.split()
-                    return line + tokens[index + (2 if last else 1):], 0
+                    tokens = split_line(value) + tokens[index + (2 if last else 1):]
+                    if not spec.line_is_arguments:
+                        return tokens, 0
+                    index, n = 0, len(tokens)
+                    continue
                 # `-nu deploy`: the last letter with a value takes the next word; if it
                 # is not the last, the value is attached (`-n10`).
                 index += 2 if last else 1
@@ -2066,13 +2077,30 @@ GREP_LONG_VALUES = frozenset({
     "--directories", "--include", "--exclude", "--exclude-from", "--exclude-dir", "--label", "--binary-files",
     "--group-separator",
 })
+# The long options without a value. grep takes any unambiguous beginning of a long
+# name (`--fil x` is `--file x`): a name that is in neither list is not guessed at.
+GREP_LONG_FLAGS = frozenset({
+    "--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp", "--ignore-case", "--no-ignore-case",
+    "--invert-match", "--word-regexp", "--line-regexp", "--count", "--color", "--colour", "--files-without-match",
+    "--files-with-matches", "--only-matching", "--quiet", "--silent", "--no-messages", "--byte-offset",
+    "--with-filename", "--no-filename", "--line-number", "--initial-tab", "--null", "--null-data", "--text",
+    "--binary", "--recursive", "--dereference-recursive", "--line-buffered", "--no-group-separator",
+})
+# A redirection among the words: `<`, `2>`, `>>`, alone or with its target attached.
+REDIRECTION_WORD = re.compile(r"\d*(?:<>|>>|<|>)")
 
 
 def grep_pattern_words(args: list[str]) -> set[int]:
     """Which of the raw words after `grep` hold a pattern: the values of `-e` and
     `--regexp`, or, when the pattern comes from neither `-e` nor `-f`, the first
-    operand. Every other word is an option or a file. A quoted option (`"-e"`) is
-    read as an operand: the error leaves more text in view, not less."""
+    operand. Every other word is an option or a file.
+
+    Where the reading is not sure, nothing is a pattern and nothing gets hidden
+    (security review of the commit, 2026-12-15): a long option that is not a full
+    known name (`--fil "secrets/x" f` is `--file`, and the next word a file), quotes
+    inside an option (`--fi"le"`, `-"f"`). A redirection is not an operand, with its
+    target attached (`<"secrets/x"`) or in the next word. A wholly quoted option
+    (`"-e"`) is read as an operand: that error leaves more text in view, not less."""
     patterns: set[int] = set()
     operands: list[int] = []
     from_flag = False
@@ -2080,10 +2108,18 @@ def grep_pattern_words(args: list[str]) -> set[int]:
     index = 0
     while index < len(args):
         word = args[index]
-        if options and word == "--":
+        redirection = REDIRECTION_WORD.match(word)
+        if redirection:
+            if redirection.end() == len(word):
+                index += 1
+        elif options and word == "--":
             options = False
+        elif options and word.startswith("-") and len(word) > 1 and ("'" in word.partition("=")[0] or '"' in word.partition("=")[0]):
+            return set()
         elif options and word.startswith("--"):
             name, equals, _ = word.partition("=")
+            if name not in GREP_LONG_VALUES and name not in GREP_LONG_FLAGS:
+                return set()
             if name in ("--regexp", "--file"):
                 from_flag = True
             if name == "--regexp":
@@ -4465,6 +4501,7 @@ def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0) -> None:
 
 # The words without which no command can install an extension: runners, installers of
 # skills, `claude plugin`, `git clone`. Used only when the check itself fails.
+FD_DUPLICATION_IN_LINE = re.compile(r"\d*[<>]&(?:\d+|-)")
 EXTENSION_WORDS = re.compile(r"\b(?:npx|bunx|pnpx|dlx|exec|x|skills|add-skill|openskills|plugins?|clone)\b")
 
 
@@ -4501,12 +4538,15 @@ def check_extension_install(cmd: str, cwd: str = "", depth: int = 0, cwd_known: 
         # word the installer gets: the first command of the line, with nothing in front
         # of it, and no substitution anywhere. After `… | xargs` or with a `$(…)` the
         # source may come from elsewhere (security review of the commit, 2026-12-15).
-        help_only = (
-            depth == 0
-            and segment is segments[0]
-            and tokens == shell_tokens(segment)
-            and not re.search(r"\$\(|`|[<>]\(|\$\{|\$\w", cmd)
-        )
+        # A `2>&1` cuts the segment at its `&`: the words after it are read from the
+        # line without the duplications, or `… --help 2>&1 acme/skills` would show no
+        # source in its first piece.
+        help_only = False
+        if depth == 0 and segment is segments[0] and not re.search(r"\$\(|`|[<>]\(|\$\{|\$\w|>\||&>|>&(?!\d|-)", cmd):
+            whole = shell_segments(FD_DUPLICATION_IN_LINE.sub(" ", text))
+            plain = shell_tokens(whole[0]) if whole else []
+            written = [t for t in tokens if not re.fullmatch(r"\d*[<>]", t)]
+            help_only = tokens == shell_tokens(segment) and written == plain
         request = extensions.install_request(tokens, cwd, cwd_known, help_only)
         if request is None:
             continue

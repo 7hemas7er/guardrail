@@ -151,8 +151,9 @@ template or a `command -v`. Three points changed the first version:
 
 ## 7. What the security review of the commit found
 
-An automated review of the commit raised three points, fixed before release and
-pinned in `tests/cases.jsonl` (`commit review 2026-12-15: …`):
+An automated review of the commit raised three points, and of their fix four
+more. All fixed before release and pinned in `tests/cases.jsonl`
+(`commit review 2026-12-15: …`):
 
 - The first version hid from the project rules everything a grep had between
   quotes, files included. A rule may forbid reading a file, and
@@ -166,6 +167,17 @@ pinned in `tests/cases.jsonl` (`commit review 2026-12-15: …`):
   installer may still get one. `--help` without a source counts as the usage text
   only for the first command of the line, with nothing in front of it and no
   expansion anywhere on the line.
+- `grep --fil "secrets/prod.yaml" notes.txt`: grep takes any unambiguous beginning
+  of a long option, so `--fil` is `--file` and the next word a file, which the
+  reading took for the pattern. A long option that is not a full known name, or
+  quotes inside an option, and nothing of that grep is hidden.
+- `grep <"secrets/prod.yaml" .`: a redirection with its target attached was the
+  first operand, that is the pattern. Redirections are not operands.
+- `npx skills add --help 2>&1 acme/skills`: the cut of the line at `&` left the
+  source in a second piece. The words are read from the line without its
+  descriptor duplications, and `>&`, `&>` and `>|` refuse the exception.
+- `env -S '-u X rm .guardrail.json'`: the line of `-S` is more arguments of env,
+  options included, not a command. `flock -c` keeps carrying a command.
 
 ## What the replay shows that is not a change
 
