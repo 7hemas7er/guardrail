@@ -98,6 +98,26 @@ def main() -> int:
                               extensions.tree_fingerprint(one)[0] is None)
             (one / skipped).unlink()
         failures += check("fingerprint: links gone, back to the value", extensions.tree_fingerprint(one)[0] == first)
+        # A link that stays inside but leads into what is left out: no fingerprint.
+        (one / "__pycache__").mkdir()
+        (one / "__pycache__" / "run.sh").write_text("echo hi\n", encoding="utf-8")
+        (one / ".git").mkdir()
+        for name, target in (("scripts", "__pycache__"), ("run.sh", "__pycache__/run.sh"), ("vendor", ".git")):
+            (one / name).symlink_to(target)
+            failures += check(f"fingerprint: a link {name} -> {target} gets no fingerprint", extensions.tree_fingerprint(one)[0] is None)
+            (one / name).unlink()
+        (one / "__pycache__" / "run.sh").unlink()
+        (one / "__pycache__").rmdir()
+        (one / ".git").rmdir()
+        (one / ".in_use").mkdir()
+        (one / ".in_use" / "4242").write_text('{"pid":4242,"procStart":"8812345"}', encoding="utf-8")
+        (one / "state").symlink_to(".in_use")
+        failures += check("fingerprint: in an installed plugin, a link into the session markers gets no fingerprint",
+                          extensions.tree_fingerprint(one, installed_plugin=True)[0] is None)
+        (one / "state").unlink()
+        (one / ".in_use" / "4242").unlink()
+        (one / ".in_use").rmdir()
+        failures += check("fingerprint: all of that gone, back to the value", extensions.tree_fingerprint(one)[0] == first)
         # Claude Code's session markers: left out of an installed plugin, at its root only,
         # and only while the folder holds nothing else (2026-12-02: an installed plugin
         # never matched the copy that was scanned).
