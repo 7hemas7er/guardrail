@@ -118,6 +118,30 @@ def main() -> int:
         (one / ".in_use" / "4242").unlink()
         (one / ".in_use").rmdir()
         failures += check("fingerprint: all of that gone, back to the value", extensions.tree_fingerprint(one)[0] == first)
+        # Security review of 2026-12-15: the name in another case, and a link that gets
+        # to its target through a second link kept where nothing is fingerprinted.
+        (one / "__PYCACHE__").mkdir()
+        (one / "cache").symlink_to("__PYCACHE__")
+        failures += check("fingerprint: a link into a skipped name in another case gets no fingerprint",
+                          extensions.tree_fingerprint(one)[0] is None)
+        (one / "cache").unlink()
+        (one / "__PYCACHE__").rmdir()
+        (one / "__pycache__").mkdir()
+        (one / "__pycache__" / "hop").symlink_to("../SKILL.md")
+        (one / "run.md").symlink_to("__pycache__/hop")
+        failures += check("fingerprint: a link through a second link in a skipped folder gets no fingerprint",
+                          extensions.tree_fingerprint(one)[0] is None)
+        (one / "run.md").unlink()
+        (one / "__pycache__" / "hop").unlink()
+        (one / "__pycache__").rmdir()
+        (one / "first.md").symlink_to("SKILL.md")
+        direct = extensions.tree_fingerprint(one)[0]
+        failures += check("fingerprint: a link straight to a file of the folder is recorded", bool(direct) and direct != first)
+        (one / "second.md").symlink_to("first.md")
+        failures += check("fingerprint: a link to that link gets no fingerprint", extensions.tree_fingerprint(one)[0] is None)
+        (one / "second.md").unlink()
+        (one / "first.md").unlink()
+        failures += check("fingerprint: links gone again, back to the value", extensions.tree_fingerprint(one)[0] == first)
         # Claude Code's session markers: left out of an installed plugin, at its root only,
         # and only while the folder holds nothing else (2026-12-02: an installed plugin
         # never matched the copy that was scanned).

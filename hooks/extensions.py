@@ -206,9 +206,18 @@ def _tree_fingerprint(root: Path, deadline: float | None, installed_plugin: bool
                 # Inside the folder, but in what the fingerprint leaves out: `scripts ->
                 # __pycache__`, `run.sh -> .git/x`. The link would be recorded and what it
                 # leads to would not (security review of the commit, 2026-12-15).
-                inside = real.relative_to(root).parts if real != root else ()
+                # Names are compared without their case: where the filesystem does not
+                # tell `.GIT` from `.git`, a link to `.GIT/x` leads into git's store.
+                inside = tuple(part.casefold() for part in real.relative_to(root).parts) if real != root else ()
                 if any(part in SKIPPED_DIRS for part in inside) or (installed_plugin and inside[:1] == (IN_USE_DIR,)):
                     return None, f"a link leads to content that is not fingerprinted: {relative}"
+                # One hop only. What is recorded is where the link points, and a link
+                # that reaches its target through another link (`a -> __pycache__/hop`,
+                # `hop -> ../x.sh`) depends on that other one too, which may sit where
+                # nothing is fingerprinted and be pointed elsewhere later.
+                direct = Path(os.path.normpath(os.path.join(path.parent, os.readlink(path))))
+                if direct != real:
+                    return None, f"a link leads through another link: {relative}"
                 digest.update(b"L" + os.readlink(path).encode("utf-8", "surrogateescape") + b"\0")
                 continue
             # Only regular files are read. Opening a FIFO waits for a writer, and a hook
