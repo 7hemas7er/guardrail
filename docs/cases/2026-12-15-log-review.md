@@ -151,8 +151,8 @@ template or a `command -v`. Three points changed the first version:
 
 ## 7. What the security review of the commit found
 
-An automated review of the commit raised three points, and five more passes on
-the fixes sixteen more. All fixed before release and pinned in `tests/cases.jsonl`
+An automated review of the commit raised three points, and six more passes on
+the fixes seventeen more. All fixed before release and pinned in `tests/cases.jsonl`
 (`commit review 2026-12-15: …`):
 
 - The first version hid from the project rules everything a grep had between
@@ -206,7 +206,8 @@ the fixes sixteen more. All fixed before release and pinned in `tests/cases.json
   between the two characters.
 - `watch <(true) grep 'a; rm -rf x' f`: the words after the `)` of a process
   substitution belong to the command before it. On a line with `<(` or `>(`
-  nothing is quieted.
+  nothing is quieted, also with a line continuation between the two characters
+  (the same for `$(` and `<<`).
 
 The last passes all came from one choice of this change: reading a grep behind a
 launcher as a grep. Where that reading is not sure, the answer is now the one of

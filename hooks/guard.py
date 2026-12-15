@@ -2012,7 +2012,10 @@ GIT_VALUE_OPTIONS = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namesp
 # Process substitutions too (`<(…)`, `>(…)`): the words after their `)` belong to the
 # command before them, and the scanner would start a command there (security review
 # of the commit, 2026-12-15: `watch <(true) grep 'a; rm -rf x' f`).
-UNMODELED_QUOTING = re.compile(r"\$['\"(]|`|(?:^|[\s;&|()])#|<<|[<>]\(")
+# Blanks are allowed between the two characters of each construct: a line
+# continuation there is a space by the time the text gets here, and bash deletes it
+# (`watch <\\⏎(true) grep …` is `watch <(true) grep …`).
+UNMODELED_QUOTING = re.compile(r"\$[ \t]*['\"(]|`|(?:^|[\s;&|()])#|<[ \t]*<|[<>][ \t]*\(")
 
 
 def quoted_words(text: str) -> list[list[list[tuple[str, int, int, bool]]]] | None:
