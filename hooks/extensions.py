@@ -427,7 +427,23 @@ def _verb(words: list[str], verbs: tuple[str, ...] | frozenset[str]) -> int | No
     return next((index for index, word in enumerate(words) if word in verbs), None)
 
 
-def _one_source(what: str, operands: list[str], cwd: str) -> Install:
+def _asks_help(args: list[str]) -> bool:
+    """`--help` among the options, before any `--`."""
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg == "--help":
+            return True
+    return False
+
+
+def _one_source(what: str, operands: list[str], cwd: str, help_asked: bool = False) -> Install | None:
+    if not operands and help_asked:
+        # `npx skills add --help` installs nothing: with no source at all the installer
+        # has only its usage to print (2026-12-05, denied while reading the options of
+        # the installer the scan was about to use). With a source the line stays an
+        # install: what an installer does with both is not for this hook to guess.
+        return None
     if len(operands) > 1:
         # With an option of unknown arity in between (`add --x ./approved <URL>`) the
         # source may be any of them: an approved folder must not vouch for the rest.
@@ -440,7 +456,7 @@ def _program_install(program: str, args: list[str], cwd: str, cwd_known: bool) -
         words = _positionals(args, frozenset({"--skill", "-s", "--agent", "-a"}))
         if program in VERBLESS_INSTALLERS:
             # `npx add-skill <source>`: no verb, every word is a possible source.
-            return _one_source("skill", words, cwd)
+            return _one_source("skill", words, cwd, _asks_help(args))
         at = _verb(words, SKILLS_INSTALL)
         if at is None:
             return None
@@ -449,7 +465,7 @@ def _program_install(program: str, args: list[str], cwd: str, cwd_known: bool) -
         # A word before the verb is there only through an option of unknown arity, and
         # may be what the installer takes as the source: an operand like the others
         # (commit security review, 2026-12-02).
-        return _one_source("skill", words[:at] + words[at + 1:], cwd)
+        return _one_source("skill", words[:at] + words[at + 1:], cwd, _asks_help(args))
 
     if program in ("claude", "claude-code"):
         words = _positionals(args, CLAUDE_VALUE_FLAGS)
@@ -464,6 +480,8 @@ def _program_install(program: str, args: list[str], cwd: str, cwd_known: bool) -
         if verb in ("install", "i"):
             if len(words) > 1:
                 return Install(f"plugin {' '.join(words)}", " ".join(words), why="more than one operand: which one is the plugin cannot be told here. Install one plugin at a time")
+            if not words and _asks_help(args):
+                return None
             return _marketplace_plugin(words[0] if words else "")
         if verb == "update":
             return Install("plugin update", " ".join(words), why="an update replaces the plugin with whatever its marketplace serves now")
@@ -472,7 +490,7 @@ def _program_install(program: str, args: list[str], cwd: str, cwd_known: bool) -
             return None
         if words[at] == "update":
             return Install("marketplace update", " ".join(words[at + 1:]), why="an update replaces the marketplace with whatever its repository serves now")
-        return _one_source("marketplace", words[at + 1:], cwd)
+        return _one_source("marketplace", words[at + 1:], cwd, _asks_help(args))
 
     if program == "git" and "clone" in args:
         return _clone(args, cwd, cwd_known)

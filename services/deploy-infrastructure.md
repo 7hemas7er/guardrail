@@ -74,7 +74,11 @@ The invoked script is read by the hook and scanned with the same rules as the
 direct command: an `rsync --delete` inside `deploy.sh` counts as much as an
 `rsync --delete` typed by hand. The outcome is a confirmation, not a block,
 because a human wrote the script and the human decides; the exception is a
-command in `deny_commands`, which stays blocked even inside a script. The
+command in `deny_commands`, which stays blocked even inside a script. The two
+lists describe commands: the quoted pattern of a `grep` written plainly is not
+read for them (`ps -eo args | grep -E "build-and-push|git push"` asked as a push
+nine times in two weeks, docs/cases/2026-12-15-log-review.md). A script named
+without quotes is still read, also as the file a `grep` opens. The
 syntax check (`bash -n deploy.sh`, `sh -n`, `dash -n`) executes nothing, and
 is not scanned.
 

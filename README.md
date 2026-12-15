@@ -151,8 +151,8 @@ Put `.guardrail.json` in the repo root. Full example in
 | `ask_mcp_servers` | shared servers: writes need confirmation |
 | `prose_mcp_servers` | exact names of MCP servers that only write text (docs, notes): the text in their content fields (`content`, `body`, `title`…) is not read for `prod_patterns`, so a document that mentions production is not taken for a production change. Ids and other parameters still count. On every other server the whole input counts |
 | `prod_patterns` | regexes that mark as production a `psql`/`mysql`/`pg_restore` command, an MCP server name, or the parameters of an MCP call (e.g. the Azure resource group) |
-| `deny_commands` | regexes on the Bash command: hard block |
-| `ask_commands` | regexes on the Bash command: confirmation |
+| `deny_commands` | regexes on the Bash command: hard block. What a `grep` has between quotes is not read: a pattern runs nothing |
+| `ask_commands` | regexes on the Bash command: confirmation. Same as above for a `grep` pattern |
 | `allow_commands` | regexes that exempt a command from all rules (use sparingly, justify in the commit) |
 | `allow_scripts` | scripts already read and approved: `{"path": regex, "sha256": fingerprint}`. They exempt **only** the content scan, and only while the content stays the same |
 

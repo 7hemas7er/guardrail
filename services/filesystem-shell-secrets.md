@@ -85,14 +85,14 @@ does not resolve variables.
 | `mkfs`, `dd of=/dev/`, `chmod 777`, `curl \| sh`, `base64 -d \| sh` (not `printf … \| bash script.sh`: there stdin is the script's data) | BLOCK |
 | `git clean -x` | BLOCK |
 | Reading (`Read`) `.env*`, `.secrets`, keys, `.netrc`, `.pgpass`, `.npmrc`, `.git-credentials`, `~/.claude.json`, or inside `~/.ssh`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.gnupg`, `~/.docker/config.json` | BLOCK |
-| `cat`, `grep`, `head`, `sed`… on the same files from the shell (`.env.*.example` is a glob of templates, not a secret; `Object.keys(` is not a key file) | BLOCK |
+| `cat`, `grep`, `head`, `sed`… on the same files from the shell (`.env.*.example` and `.env*.example` are globs of templates, not secrets; `Object.keys(` is not a key file; `id_ed25519.pub` is a public key) | BLOCK |
 | `source .env` | CONFIRM |
 | Writing from the shell (`>`, `tee`, `cp`, `sed -i`…) to the same files | CONFIRM |
 | Writing (Write/Edit) to `~/.ssh/*`, private keys, `/etc`, `/usr` | BLOCK |
 | Writing to `.env*` (except `.example`/`.sample`/`.template`/`.dist`) and to the other secret files | CONFIRM |
 | Writing to a top-level dotfile of the home directory (`~/.bashrc`, `~/.gitconfig`…) | CONFIRM |
 | Writing, from a tool or from the shell, to `.guardrail.json`, `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.claude/commands|skills|agents|rules` | CONFIRM |
-| Removing `.guardrail.json` from the shell (`rm`, `unlink`, `mv` as source, `git rm`, `git mv`, `find … -delete`), including through a glob (`.guardrail*`), with different letter case, together with the folder that contains it (`rm -rf project`, `git rm -r .`) or inside a launched script | BLOCK |
+| Removing `.guardrail.json` from the shell (`rm`, `unlink`, `mv` as source, `git rm`, `git mv`, `find … -delete`), including through a glob (`.guardrail*`), with different letter case, together with the folder that contains it (`rm -rf project`, `git rm -r .`), behind a keyword or a launcher (`do rm …`, `then rm …`, `{ rm …; }`, `nice rm …`, `exec rm …`, `sudo -n rm …`) or inside a launched script | BLOCK |
 | A second name for `.guardrail.json` (`ln`, `cp -l`, `cp -s`) | BLOCK |
 | Writing (Write/Edit) to `.claude/settings.json`, `.claude/settings.local.json`, `.claude/CLAUDE.md` and to a project's `.claude/hooks|commands|skills|agents|rules` | CONFIRM |
 | Writing, from a tool or from the shell, in `~/.claude/plugins` or `~/.claude/hooks` (the code of guardrail itself) | BLOCK |

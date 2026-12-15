@@ -36,6 +36,7 @@ Standard library only. No dependencies, no network.
 from __future__ import annotations
 
 import fnmatch
+import functools
 import hashlib
 import json
 import os
@@ -45,6 +46,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import extensions  # hooks/extensions.py: installs of skills and plugins, approved fingerprints
 import mask  # hooks/mask.py: masking of reserved terms, active only with the map
@@ -943,15 +945,20 @@ def check_rm_outside_project(cmd: str, cwd: str, depth: int = 0) -> None:
 # A glob can stand in the chain: `.env.*.example` names templates only, and is one
 # (2026-11-22: `grep -n REDIS_HOST .env.example .env.*.example` denied twice).
 # `.env*` and `.env.*` stay secrets: the chain does not end in a template suffix.
+# The glob can follow the name too: `.env*.example` names templates only
+# (2026-12-15: `grep -rn ASSISTANT_ .env*.example` denied twice in one audit).
 # Two identifiers are not key files: `Object.keys(x)` and `page.keyboard.press(…)`,
 # where `.key` is the start of a name. Only those: `server.key2`, `deploy.keys`,
 # `prod.keystore` stay secrets (review of 2026-12-01). 2026-11-09: a node script asked
 # seven times as a "write to the secret file Object.key".
+# `id_ed25519.pub` is the public half, made to be handed out: `cat ~/.ssh/id_ed25519.pub`
+# was denied three times on 2026-12-07 and 2026-12-08 while a new machine was being
+# given access. `id_ed25519`, `id_ed25519*` and `id_ed25519.pu?` stay secrets.
 SECRET_FILE = re.compile(
-    r"(?:[\w./~-]*/)?(?:(?<![^\s\"'=/(;&|{,<>:])\.env(?:rc)?(?:\.[\w*?-]+)*(?![A-Za-z0-9])|\.secrets|\.netrc|\.pgpass|\.my\.cnf|\.htpasswd"
+    r"(?:[\w./~-]*/)?(?:(?<![^\s\"'=/(;&|{,<>:])\.env(?:rc)?[*?]*(?:\.[\w*?-]+)*(?![A-Za-z0-9])|\.secrets|\.netrc|\.pgpass|\.my\.cnf|\.htpasswd"
     r"|\.claude\.json|\.credentials\.json|credentials\.json|\.git-credentials|\.npmrc|\.pypirc"
     r"|\.aws/credentials|\.docker/config\.json|\.kube/config|gh/hosts\.yml|\.gnupg/[^\s\"']+"
-    r"|[\w.-]+\.(?:pem|key|p12|pfx)(?!s\s*\(|board)|id_(?:rsa|ed25519|ecdsa|dsa))"
+    r"|[\w.-]+\.(?:pem|key|p12|pfx)(?!s\s*\(|board)|id_(?:rsa|ed25519|ecdsa|dsa)(?!\.pub\b))"
 )
 # Commands that print or transform the content of a file: the secret ends up
 # in the session transcript, which stays on disk.
@@ -995,10 +1002,61 @@ WRITER_TARGETS = {
     "dd": "of",
     "python": "opaque", "python3": "opaque", "node": "opaque",
 }
-# What stands *before* the real command: `sudo -u deploy rm x`, `FOO=1 tee y`,
-# `timeout 60 grep …`.
-COMMAND_PREFIX = re.compile(r"^(?:sudo|command|env|nohup|time|xargs|\w+=.*)$")
-PREFIX_VALUE_FLAGS = {"-u", "-g", "-U", "-C", "-p", "-r", "-t", "-n", "-I"}
+# What stands *before* the real command without being it: `sudo -u deploy rm x`,
+# `FOO=1 tee y`, `timeout 60 grep …`, `do rm x`, `then tee y`.
+#
+# Keywords after which a command starts. Without them `for f in 1; do rm
+# .guardrail.json; done` and `if true; then cp x .claude/hooks/y; fi` named `do` and
+# `then` as the command, and the removal and the write passed (known since
+# 2026-10-05, found again by the review of 2026-12-15). And a `grep 'a|b.key' $f`
+# inside a loop had its pattern read as a file (2026-12-12).
+# `(` too: the cut of the line does not split at a bare parenthesis, and in
+# `( grep 'a|b.key' f )` it stood as the command.
+SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "}", "("})
+# `FOO=1`, `PATH+=:x`, `a[1]=x` in front of a command.
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
+
+
+class Launcher(NamedTuple):
+    values: frozenset[str] = frozenset()  # options that carry a value (it is not the command)
+    positionals: int = 0  # fixed arguments before the command: the file of flock
+    line: frozenset[str] = frozenset()  # options whose value is a command line (env -S)
+
+
+# Commands that only launch the command that follows them: in front of rm they do
+# not change what is deleted. Each has its own options, not a common set: `sudo -n`
+# takes no value and `nice -n` does, and with one set for all `sudo -n rm
+# .guardrail.json` took rm for the value of -n and asked only about sudo. It is a
+# list, and a list always has a hole: it covers the forms that are really written.
+# A launcher missing here, in front of rm, hides it.
+LAUNCHERS: dict[str, Launcher] = {
+    "sudo": Launcher(frozenset({"-u", "-g", "-U", "-C", "-D", "-R", "-T", "-p", "-r", "-t", "-h", "--user", "--group", "--chdir", "--prompt", "--host"})),
+    "doas": Launcher(frozenset({"-u", "-C"})),
+    "command": Launcher(),
+    "builtin": Launcher(),
+    "env": Launcher(frozenset({"-u", "-C", "--unset", "--chdir"}), line=frozenset({"-S", "--split-string"})),
+    "exec": Launcher(frozenset({"-a"})),
+    "nohup": Launcher(),
+    "setsid": Launcher(),
+    "time": Launcher(frozenset({"-f", "-o", "--format", "--output"})),
+    "nice": Launcher(frozenset({"-n", "--adjustment"})),
+    "ionice": Launcher(frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"})),
+    "stdbuf": Launcher(frozenset({"-i", "-o", "-e", "--input", "--output", "--error"})),
+    "flock": Launcher(
+        frozenset({"-w", "-E", "--timeout", "--wait", "--conflict-exit-code"}), positionals=1, line=frozenset({"-c", "--command"})
+    ),
+    "unshare": Launcher(frozenset({"-S", "-G", "--setuid", "--setgid", "--propagation"})),
+    "xargs": Launcher(
+        frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof",
+                   "--max-args", "--max-lines", "--max-procs", "--max-chars"})
+    ),
+    "watch": Launcher(frozenset({"-n", "--interval"})),
+    "busybox": Launcher(),
+    "chroot": Launcher(frozenset({"--userspec", "--groups"}), positionals=1),
+}
+# `watch` hands its words to `sh -c`: behind it a quoted argument is shell text again,
+# not the inert pattern of a grep (`watch grep 'a; rm -rf x' f` runs the rm).
+SHELL_STRING_LAUNCHERS = frozenset({"watch"})
 # `timeout` has a mandatory duration between itself and the command: without
 # skipping it, `timeout 60 grep -o "process\.env" bin` takes 60 as the command and
 # the pattern as a file. False positive of 2026-09-28.
@@ -1015,24 +1073,78 @@ def after_timeout(tokens: list[str], index: int) -> int:
     return index
 
 
+def command_prints(args: list[str]) -> bool:
+    """`command -v rm`, `-V`, `-pv`: prints where the command is, does not launch it."""
+    for arg in args:
+        if not arg.startswith("-") or arg == "--":
+            return False
+        if re.fullmatch(r"-[pvV]*[vV][pvV]*", arg):
+            return True
+    return False
+
+
+def after_launcher_options(tokens: list[str], index: int, spec: Launcher) -> tuple[list[str], int]:
+    """The index of the command a launcher launches: after its options, the values
+    they carry and its fixed arguments. If an option carries a command line
+    (`env -S 'rm -rf x'`), the line takes the place of the options."""
+    short = {v[1] for v in spec.values if len(v) == 2}
+    positionals, options, n = spec.positionals, True, len(tokens)
+    while index < n:
+        word = tokens[index]
+        if options and word == "--":
+            options = False
+            index += 1
+        elif options and word.startswith("-") and len(word) > 1:
+            base, equals, value = word.partition("=")
+            if base in spec.line:
+                if not equals:
+                    value = tokens[index + 1] if index + 1 < n else ""
+                    index += 1
+                try:
+                    line = shlex.split(value)
+                except ValueError:
+                    line = value.split()
+                return line + tokens[index + 1:], 0
+            if base in spec.values:
+                index += 1 if equals else 2
+            elif word[1] != "-" and (k := next((x for x, ch in enumerate(word[1:]) if ch in short), None)) is not None:
+                # `-nu deploy`: the last letter with a value takes the next word; if it
+                # is not the last, the value is attached (`-n10`).
+                index += 2 if k == len(word) - 2 else 1
+            else:
+                index += 1
+        elif positionals > 0:
+            positionals -= 1
+            index += 1
+        else:
+            break
+    return tokens, min(index, n)
+
+
 def without_prefixes(tokens: list[str]) -> list[str]:
-    """The real command with its arguments, stripped of what stands before it."""
-    seen_prefix = False
-    while tokens:
-        if os.path.basename(tokens[0]) == "timeout":
-            tokens = tokens[after_timeout(tokens, 1):]
-            seen_prefix = False
+    """The real command with its arguments, stripped of what stands before it:
+    keywords (`then`, `do`, `{`, `!`), assignments (`FOO=1`, `PATH+=x`) and launchers
+    (`sudo -u deploy`, `nice -n 10`, `timeout 60`, `env -i -u HOME`, `flock f`…), each
+    with its own options. Empty when there is no command (`FOO=1`, `sudo -v`).
+
+    The result is the tail of `tokens`, except after an option that carries a command
+    line (`env -S '…'`), whose words are returned in its place."""
+    tokens = list(tokens)
+    index = 0
+    while index < len(tokens):
+        word = tokens[index]
+        if word in SHELL_KEYWORDS or ASSIGNMENT.match(word):
+            index += 1
             continue
-        if COMMAND_PREFIX.match(tokens[0]):
-            tokens = tokens[1:]
-            seen_prefix = True
+        name = os.path.basename(word)
+        if name == "timeout":
+            index = after_timeout(tokens, index + 1)
             continue
-        # The flags of sudo/env/xargs, not those of the real command.
-        if seen_prefix and tokens[0].startswith("-"):
-            tokens = tokens[2:] if tokens[0] in PREFIX_VALUE_FLAGS else tokens[1:]
-            continue
-        break
-    return tokens
+        spec = LAUNCHERS.get(name)
+        if spec is None or (name == "command" and command_prints(tokens[index + 1:])):
+            break
+        tokens, index = after_launcher_options(tokens, index + 1, spec)
+    return tokens[index:]
 IN_PLACE_FLAG = re.compile(r"^--in-place|^-[a-zA-Z]*i")
 # Code (Python, JavaScript) that writes, deletes or moves files. Deliberately
 # broad: a false alarm here only falls back to the cautious behaviour of before.
@@ -1230,13 +1342,23 @@ def unsegmented_redirect_targets(text: str) -> list[str]:
     return targets + [m.group("target") for m in ANY_REDIRECT.finditer(whole[0] if whole else text)]
 
 
-def shell_tokens(segment: str) -> list[str]:
-    """Tokens of the command, redirections removed. Unbalanced quotes: best effort."""
+@functools.lru_cache(maxsize=8192)
+def _shell_tokens(segment: str) -> tuple[str, ...]:
     cleaned = REDIRECT.sub(" ", segment)
     try:
-        return shlex.split(cleaned)
+        return tuple(shlex.split(cleaned))
     except ValueError:
-        return cleaned.split()
+        return tuple(cleaned.split())
+
+
+def shell_tokens(segment: str) -> list[str]:
+    """Tokens of the command, redirections removed. Unbalanced quotes: best effort.
+
+    Remembered per segment: the checks on protected files, removals, links and secrets
+    each tokenize the same segments, and shlex was most of the time of a command that
+    names a large script (2026-12-15: up to 2 s for `php -l` on a controller, of the
+    10 s the hook has)."""
+    return list(_shell_tokens(segment))
 
 
 def plugin_data(arg: str) -> bool:
@@ -1924,10 +2046,11 @@ LEADING_KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "unti
 QUOTED_PUNCTUATION = frozenset(";&|()<>\n")
 
 
-def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_COMMANDS) -> str:
+def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_COMMANDS, whole: bool = False) -> str:
     """`text` with the shell punctuation inside the quoted arguments of `commands`
     turned into `_`, so that the rules that cut the line at every `;`, `|` or `)`
-    stop cutting through a pattern.
+    stop cutting through a pattern. With `whole`, every character of those
+    arguments: see `project_rules_text`.
 
     In `grep -nE 'curl|sudo|rm -rf /' demo.sh` nothing runs but grep, and yet the
     `|` put `sudo` and `rm` in command position: a confirmation, and a block for
@@ -1950,7 +2073,9 @@ def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_C
         while k < len(texts) and texts[k] in LEADING_KEYWORDS:
             k += 1
         command = without_prefixes(texts[k:])
-        if not command or command[0] not in commands:
+        if not command or command[0] not in commands or command != texts[len(texts) - len(command):]:
+            continue
+        if any(os.path.basename(t) in SHELL_STRING_LAUNCHERS for t in texts[k:len(texts) - len(command)]):
             continue
         for word in words[len(texts) - len(command) + 1:]:
             for kind, a, b, active in word:
@@ -1960,9 +2085,34 @@ def quiet_quoted_arguments(text: str, commands: frozenset[str] = INERT_PATTERN_C
                             chars[i] = "_"
                 elif not active:
                     for i in range(a + 1, b - 1):
-                        if chars[i] in QUOTED_PUNCTUATION:
+                        if whole or chars[i] in QUOTED_PUNCTUATION:
                             chars[i] = "_"
     return "".join(chars)
+
+
+# After any of these, `grep` may no longer be grep: a function or an alias with its
+# name, another PATH, code brought in by source or eval.
+REDEFINES_COMMANDS = re.compile(r"\b(?:alias|function|eval|source|hash|enable)\b|\(\s*\)|\bPATH\+?=|(?:^|[;&|\s])\.\s")
+
+
+def project_rules_text(project_text: str) -> str:
+    """The text `deny_commands` and `ask_commands` are matched against: without what
+    a grep in command position has between quotes.
+
+    A project rule describes a command, and nothing in a grep's quoted arguments runs.
+    Yet `ps -eo args | grep -E "build-and-push|git (rebase|push)"` asked as a push,
+    nine times while waiting for builds, and `grep -n -E "…|/promote|/deploy-prod|if:"
+    promote-to-production.yml` was denied as a promotion (2026-12-04): 19 of the 166
+    project-rule hits of two weeks on two machines were the text of a grep pattern.
+    The rules cannot avoid it by themselves: one anchored at the command position
+    still meets `\\|git worktree` in a pattern, one that is not meets everything.
+
+    Only for a grep written plainly, on a line the scanner reads whole and that does
+    not redefine commands. `allow_commands` keeps reading the line as written: hiding
+    text from it could only make it match more."""
+    if REDEFINES_COMMANDS.search(project_text):
+        return project_text
+    return quiet_quoted_arguments(project_text, whole=True)
 
 
 def strip_interpreter_heredocs(text: str) -> str:
@@ -3488,7 +3638,8 @@ def check_shell_line(text: str, config: dict, cwd: str, depth: int, inherited: b
     if depth == 0 and matches_any(config["allow_commands"], project_text):
         return
 
-    if (pattern := matches_any(config["deny_commands"], project_text)):
+    rules_text = project_rules_text(project_text)
+    if (pattern := matches_any(config["deny_commands"], rules_text)):
         deny(f"command forbidden by the project configuration (.guardrail.json, rule {pattern!r}).")
 
     check_inline_shell(text, config, cwd, depth, inherited)
@@ -3576,7 +3727,7 @@ def check_shell_line(text: str, config: dict, cwd: str, depth: int, inherited: b
     if re.search(r"(?:^|[;&|(]\s*)sudo\b", text):
         ask("sudo: a privileged command. What does it do, and why does it need root? Confirm.")
 
-    if (pattern := matches_any(config["ask_commands"], project_text)):
+    if (pattern := matches_any(config["ask_commands"], rules_text)):
         ask(f"command that requires confirmation per the project configuration (rule {pattern!r}).")
 
 
@@ -4289,7 +4440,17 @@ def check_extension_install(cmd: str, cwd: str = "", depth: int = 0, cwd_known: 
             )
         # The fingerprint is taken now, the install runs afterwards: anything else in
         # the same command could change the folder in between (`echo x >> SKILL.md && npx …`).
-        if depth or len(segments) > 1:
+        if depth:
+            # `ssh host 'claude plugin install …'`, `bash -c '…'`. On 2026-12-07 the
+            # answer was "run the install alone" for an install on another machine: the
+            # agent did, twice more, and got the same words.
+            deny(
+                f"install of an agent extension ({shown}) inside a string passed to another shell (ssh, bash -c): "
+                "the folder checked here is this machine's, and may not be the one that shell installs from. "
+                "Run the install alone, as a command of its own. On another machine the hook cannot read what "
+                "would be installed: the user installs it there."
+            )
+        if len(segments) > 1:
             deny(
                 f"install of an agent extension ({shown}) together with other commands: the folder is checked "
                 "before the command runs, and what runs first could change it. Run the install alone."
