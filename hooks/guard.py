@@ -4731,7 +4731,7 @@ def check_write(tool_input: dict, cwd: str) -> None:
 # Bash and Monitor. The matcher in hooks.json is `*`, and with it a Monitor command
 # arrives as a call of the tool `Monitor` (only a matcher that names Bash gets it as
 # a Bash call): up to 0.13.3 no rule read it, and `rm -rf "$X"` or the install of a
-# skill passed from there (seen in a trial session, 2026-12-19).
+# skill passed from there (docs/cases/2026-12-19-claude-code-changes.md).
 SHELL_TOOLS = mask.SHELL_TOOLS
 
 

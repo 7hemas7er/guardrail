@@ -201,8 +201,8 @@ def mask_value(value: Any, pairs: list[tuple[str, str]]) -> Any:
 # ---------------------------------------------------------------------------
 
 def wrap_command(cmd: str) -> str:
-    """The command of Bash or Monitor rewritten: the model's text goes to the runner untouched via
-    heredoc, and the runner inserts the real terms by reading the map.
+    """The command of Bash or Monitor rewritten: the model's text goes to the runner
+    untouched via heredoc, and the runner inserts the real terms by reading the map.
 
     The already converted command is not put in `updatedInput`, although the model
     does not see it: the confirmation request would see it and, in auto mode, so

@@ -21,8 +21,10 @@ Monitor: while true; do cat .env; …; done   → allowed
 Monitor: rm .guardrail.json                 → allowed, also where guardrail is off
 ```
 
-Found by reading, not in a log: the log holds only what was stopped. How many
-commands went that way is not known.
+Found by reading the code, then confirmed by the cases added to
+`tests/cases.jsonl`: run against the old hook, those commands were let through. Not
+in a log: the log holds only what was stopped, and how many commands went that way
+is not known.
 
 **Change** (`SHELL_TOOLS`): a Monitor command is judged with every rule of a Bash
 command, project rules included.
