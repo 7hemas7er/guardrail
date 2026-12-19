@@ -99,6 +99,7 @@ does not resolve variables.
 | Writing (Write/Edit) outside the current project, the scratchpad and Claude Code's memory; a worktree of the same repository counts as the project | CONFIRM |
 | Installing a skill or a plugin from a remote source (`npx skills add <URL>`, `claude plugin marketplace add <repo>`, `git clone` into `.claude/skills`), or updating one; in every folder, also where guardrail is off | BLOCK |
 | Installing one from a local folder, or a plugin kept inside a marketplace on disk | allowed only if the folder's fingerprint is in `allow_extensions` of `~/.guardrail.json` (see `/guardrail:scan`), otherwise BLOCK |
+| A command launched with the Monitor tool (with the project's `deny_commands` and `ask_commands` too) | as the same command from Bash |
 | Code passed to a shell as a string (`bash -c "…"`, `sh -c '…'`, `eval …`, `ssh host "…"`): analyzed with the same rules, same outcome | as the command it contains |
 
 On that last row: the first token of a string passed to a shell is in command
@@ -115,6 +116,9 @@ placeholder: a project rule that asks for confirmation on a variable after
 `git` (ARGO does, to catch a hidden `push`) asks for it here too. A name that
 holds only literal lists is read as those lists, nothing more: `const args =
 ["status"]; spawn("git", args)` passes.
+
+**Stated limit**: the commands of the PowerShell tool, on by default on Windows,
+are not judged. These rules read the syntax of a POSIX shell.
 
 **Stated limit**: an interpreter that is *not* a shell stays largely out of
 scope. Of code passed as a string (`python3 -c`, `node -e`) the hook looks

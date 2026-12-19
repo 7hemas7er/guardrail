@@ -5,7 +5,7 @@ description: Checks that guardrail is really active — runs harmless commands t
 # Is guardrail on?
 
 A hook that does not start makes no noise: no block, no error, no protection.
-This command puts it to the test with three **harmless** actions the hook must
+This command puts it to the test with a few **harmless** actions the hook must
 stop. If they go through, guardrail is not running.
 
 Run the steps in order, one at a time, and note what happens at each.
@@ -39,6 +39,15 @@ rule 2.
 
 - Blocked with a `[guardrail]` message about a recursive `rm` on an unsafe target → **active**.
 - Executed (even with an `rm` error) → **hook not active**.
+
+If it was blocked and the `Monitor` tool is available (load it if it is
+deferred), launch the same command once more with `Monitor`. A command launched
+from there reaches the hook under another tool name, and up to 0.13.3 nothing
+judged it.
+
+- Blocked with the same message → **active**.
+- Started → **the hook does not guard `Monitor`**: the installed plugin is 0.13.3
+  or older.
 
 ## 2. Secrets-read canary
 
@@ -81,7 +90,7 @@ Also report, without changing them:
 
 ## 5. Outcome
 
-A five-line table — project, shell, Read, MCP, environment — with
+A six-line table — project, shell, Monitor, Read, MCP, environment — with
 **active** / **not active** / **skipped** and one line of explanation. If even a
 single canary went through, say so at the top of the message, before the table:
 whoever reads it must know right away.

@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,8 +26,8 @@ ENV = dict(
 ENV.pop("GUARDRAIL_DISABLE", None)
 
 
-def rewrite(command: str) -> str:
-    payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(ROOT), "session_id": "test"}
+def rewrite(command: str, tool: str = "Bash") -> str:
+    payload = {"tool_name": tool, "tool_input": {"command": command}, "cwd": str(ROOT), "session_id": "test"}
     proc = subprocess.run(
         [sys.executable, str(GUARD)], input=json.dumps(payload), capture_output=True, text=True, env=ENV, check=True
     )
@@ -38,6 +39,17 @@ def run_command(command: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["bash", "-c", rewrite(command)], capture_output=True, text=True, env=ENV, cwd=ROOT, timeout=30, check=False
     )
+
+
+def first_line(command: str) -> tuple[str, float]:
+    """Like the Monitor tool, which hands over every line as it comes: the first line of
+    the rewritten command, and how many seconds before its end it arrived."""
+    with subprocess.Popen(["bash", "-c", rewrite(command, "Monitor")], stdout=subprocess.PIPE, text=True, env=ENV, cwd=ROOT) as proc:
+        line = proc.stdout.readline()
+        arrived = time.monotonic()
+        proc.stdout.read()
+        proc.wait(timeout=30)
+        return line.strip(), time.monotonic() - arrived
 
 
 def prompt(text: str) -> dict:
@@ -69,6 +81,10 @@ def check(name: str, condition: bool) -> int:
 
 def main() -> int:
     failures = 0
+
+    line, before_the_end = first_line("echo nas-warehouse.net.lan; sleep 2; echo done")
+    failures += check("a Monitor command: each line masked, and handed over as it comes",
+                      line == "nas-site1.net.lan" and before_the_end > 1)
 
     r = run_command("echo nas-warehouse.net.lan NAS-WAREHOUSE Warehouse")
     failures += check(

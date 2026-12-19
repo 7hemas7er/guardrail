@@ -12,7 +12,8 @@ and answers on stdout with a decision:
 Four families of rules, all in the `decide` function:
     Bash        destructive commands, deploys that delete, SQL from the CLI on prod,
                 reads of secrets from the shell (cat .env), shell writes to the
-                guardrail configuration, invoked scripts (read and scanned)
+                guardrail configuration, invoked scripts (read and scanned); the same
+                for the commands of Monitor
     mcp__*__*   SQL queries via MCP servers: writes on prod, DELETE/UPDATE without WHERE;
                 every other MCP server: destructive or mutating operations
     Write/Edit  secret files, home dotfiles, ~/.claude, the guardrail configuration
@@ -20,7 +21,7 @@ Four families of rules, all in the `decide` function:
     Read        secret files, ~/.ssh and the other credential directories
 
 With ~/.config/guardrail/mask.tsv present, it also maps the placeholders in the
-tool input back to the real terms, runs every Bash command through the masking
+tool input back to the real terms, runs every shell command through the masking
 runner and denies the tools whose result cannot be masked (see hooks/mask.py).
 Without the map, no difference.
 
@@ -4724,6 +4725,13 @@ def check_write(tool_input: dict, cwd: str) -> None:
 # Main
 # ---------------------------------------------------------------------------
 
+# Bash and Monitor. The matcher in hooks.json is `*`, and with it a Monitor command
+# arrives as a call of the tool `Monitor` (only a matcher that names Bash gets it as
+# a Bash call): up to 0.13.3 no rule read it, and `rm -rf "$X"` or the install of a
+# skill passed from there (seen in a trial session, 2026-12-19).
+SHELL_TOOLS = mask.SHELL_TOOLS
+
+
 def decide(payload: dict) -> None:
     tool = payload.get("tool_name", "")
     tool_input = payload.get("tool_input") or {}
@@ -4731,7 +4739,7 @@ def decide(payload: dict) -> None:
 
     # Extensions are installed for the whole machine: the check does not depend on
     # the folder the session happens to be in.
-    if tool == "Bash":
+    if tool in SHELL_TOOLS:
         command = str(tool_input.get("command", ""))
         try:
             check_extension_install(command, cwd)
@@ -4750,7 +4758,7 @@ def decide(payload: dict) -> None:
     # it in the projects where it is on: by removing their .guardrail.json, by
     # writing allow_commands in ~/.guardrail.json, by touching the plugin code.
     if not is_active(cwd):
-        if tool == "Bash":
+        if tool in SHELL_TOOLS:
             check_bash_guardrail(str(tool_input.get("command", "")), cwd)
         elif tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
             path = target_path(tool_input)
@@ -4760,7 +4768,7 @@ def decide(payload: dict) -> None:
 
     config = load_config(cwd)
 
-    if tool == "Bash":
+    if tool in SHELL_TOOLS:
         command = str(tool_input.get("command", ""))
         try:
             check_bash_guardrail(command, cwd)
@@ -4834,7 +4842,7 @@ def main() -> int:
     # What the machine really runs (the checks are done on this, with the real
     # terms) and what the tool receives in place of the model's input.
     effective, rewritten = tool_input, None
-    if pairs and tool == "Bash" and str(tool_input.get("command", "")).strip():
+    if pairs and tool in SHELL_TOOLS and str(tool_input.get("command", "")).strip():
         command = str(tool_input["command"])
         effective = {**tool_input, "command": mask.unmask(command, pairs)}
         rewritten = {**tool_input, "command": mask.wrap_command(command)}

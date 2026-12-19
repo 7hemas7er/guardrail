@@ -51,8 +51,8 @@ you don't turn it on, it checks nothing and adds nothing to the context. In ever
 active project:
 
 - at every session, the core rules (`RULES-CORE.md`) enter the context;
-- every Bash command, file read and write, and MCP query goes through the
-  `guard.py` hook, with outcome `allow`, `ask` (confirmation — but in auto mode
+- every shell command (the Bash and Monitor tools), file read and write, and MCP
+  query goes through the `guard.py` hook, with outcome `allow`, `ask` (confirmation — but in auto mode
   the agent grants it, not the user) or `deny` (a block explained to the agent,
   and the only outcome auto mode cannot override);
 - the `guardrail` skill, which loads the rules for the service at hand;
@@ -87,7 +87,7 @@ in the project. Then check:
 /guardrail:check
 ```
 
-It runs three harmless actions the hook must stop and tells you whether it did. A
+It runs a few harmless actions the hook must stop and tells you whether it did. A
 hook that doesn't start makes no noise: without this check you don't know you
 are unprotected.
 

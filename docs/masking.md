@@ -70,6 +70,8 @@ placeholders. The transcript stores the rewritten version, so even a resumed
 session does not see the original again. Bash additionally goes through the
 `mask.py run` runner, which masks on the way out: it is the only way to cover a
 failing command, because a tool error (PostToolUseFailure) cannot be rewritten.
+The commands of the Monitor tool go through the same runner: the lines they print
+reach the model as they come, and no hook sees them.
 
 **Towards the machine.** The model writes placeholders and the tools receive real
 terms, through the PreToolUse `updatedInput`, which the model doesn't see
@@ -79,6 +81,7 @@ context).
 | Tool | Input: placeholder → real term | Result |
 |---|---|---|
 | Bash | yes, by the runner at execution time: the rewritten command contains only the model's text, because the confirmation and the auto mode classifier (a model) see the rewritten input | masked, even if the command fails |
+| Monitor | as Bash | each line masked as it comes. A WebSocket watch (`ws`) is **denied**: there is no command to wrap, and no hook sees its messages |
 | Read | the path, if the real file exists | masked. PDF, Office and archives **denied**: the text isn't in the bytes; via Bash `pdftotext file -` / `unzip -p` it comes out masked |
 | Grep, Glob | the pattern; the path if it exists | masked |
 | Write | the content | masked |
