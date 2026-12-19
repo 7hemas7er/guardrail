@@ -31,22 +31,30 @@ another command, it treats that folder as a write target.
 ## 0. Without arguments: the state of this machine
 
 Run `python3 -I "${CLAUDE_PLUGIN_ROOT}/hooks/extensions.py" inventory` and report
-the result as a table: user-level skills (`~/.claude/skills`) and installed
-plugins, each as approved, not approved, or without a fingerprint (too large,
+the result as a table: user-level skills (`~/.claude/skills`), installed plugins
+and what is synced from the claude.ai account (`<name>@synced`), each as approved, not approved, or without a fingerprint (too large,
 unreadable, a file that is not a regular file, a loop of links). Then list the entries of `allow_extensions` that match nothing
 installed any more. Do not write anything in this mode.
 
 ## 1. With a name already installed: scan it where it is
 
-If `$ARGUMENTS` is the name of a skill in `~/.claude/skills` or of an installed
-plugin (`name@marketplace`), the folder to scan is the installed one, as listed
-by the inventory. Skip to step 3. Say clearly that it is **already installed**:
+If `$ARGUMENTS` is the name of a skill in `~/.claude/skills`, of an installed
+plugin (`name@marketplace`) or of something synced from claude.ai (`name@synced`),
+the folder to scan is the installed one, as listed by the inventory. Skip to step 3. Say clearly that it is **already installed**:
 the scan decides whether to keep it, not whether to let it in.
 
 For an installed plugin the fingerprint to record is the one on its line of the
 inventory, not the one of `fingerprint <folder>`: Claude Code keeps a marker per
 running session in `.in_use/` at the plugin's root, the inventory leaves those
 markers out, and `fingerprint` reads a folder whole, as a source.
+
+For a `@synced` name, tell the user that Claude Code downloads it, and every later
+version of it, from their claude.ai account when it starts: no hook sees that, so
+guardrail can only report it. To keep one out they turn it off on claude.ai, or
+`claude plugin disable <name>@synced` for a plugin; `"syncClaudeAiSkills": false`
+and `"syncClaudeAiPlugins": false` in `~/.claude/settings.json` stop the download
+on this machine. The inventory lists a plugin twice while a session still uses its
+older copy: the one to scan is the newer, whose folder ends in `~g<number>`.
 
 ## 2. With a source: take a local copy
 

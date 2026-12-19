@@ -83,10 +83,12 @@ not what the extension contains: the approval has to follow a reading of it, and
 `.guardrail.json` arrives with the project: if it counted, a cloned repository
 could approve the very skill it ships.
 
-At session start guardrail fingerprints the user-level skills (`~/.claude/skills`)
-and the installed plugins, and reports once per content those that are not
-approved. It is the only way to notice an install made by hand: `/plugin install`
-in the interface, or a command typed in a terminal, pass through no hook. Project
+At session start guardrail fingerprints the user-level skills (`~/.claude/skills`),
+the installed plugins and what Claude Code syncs from the claude.ai account
+(`<name>@synced`), and reports once per content those that are not approved. It is
+the only way to notice an install made by hand: `/plugin install` in the interface,
+or a command typed in a terminal, pass through no hook. Nor does a sync: what is
+turned on for the account is downloaded, and updated, when Claude Code starts. Project
 skills (`<repo>/.claude/skills`) stay out: they arrive with the code and are
 reviewed with it.
 

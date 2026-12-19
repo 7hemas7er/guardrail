@@ -86,3 +86,40 @@ in that mode, and the `ask` of a hook is not in the list. Not tried.
 approve a call that a PreToolUse hook blocked or put up for confirmation. Claude
 Code prevents it only where its built-in guard loads: with managed settings, a
 `managed-mcp.json`, or a Team or Enterprise login.
+
+## 3. What is synced from claude.ai was one skill, and its plugins were invisible
+
+From 2.1.273 Claude Code downloads the plugins turned on for the claude.ai account
+when it starts in a terminal, as it does with the account's skills. They land in
+`~/.claude/skills/synced/<account>/` and `~/.claude/plugins/synced/<account>/`, and
+load with the trust of an installed plugin: skills, agents, hooks, MCP servers.
+
+The inventory read the first level of `~/.claude/skills` and
+`installed_plugins.json`. So:
+
+- `synced` was one skill. Beside the skills Claude Code keeps a manifest and the
+  time of the last sync, rewritten every time: 13 different fingerprints between
+  2026-12-07 and 2026-12-19 on one machine, a notice for each, and no approval that
+  could last until the next session.
+- The plugins were not there: they have no record in `installed_plugins.json`.
+  Four on the same machine (`data`, `design`, `figma`, `cowork-plugin-management`),
+  never reported.
+
+**Change** (`_synced`): each synced skill and plugin is an extension of its own,
+`<name>@synced`, with the fingerprint of its folder. The files beside them do not
+count. A plugin's folder may be called by an id, so the name comes from its
+manifest, and only if it is a plain word: it ends up in the agent's context.
+
+The first session after the update reports all of them at once, 19 on that machine.
+After that, only what changes. It is a report and not a block: the download passes
+through no hook. `/guardrail:scan` says how to turn the sync off.
+
+The layout of those folders is not documented beyond their path. If it changes, the
+likely effect is a folder reported with an odd name, not one left out in silence.
+
+## Found on the way
+
+- `tests/test_extensions.py` fails in three points with Python 3.13, before this
+  change too: `Path.resolve()` no longer raises on a loop of links, so such a folder
+  gets a fingerprint. An install from it stays blocked, as not approved. The CI runs
+  3.12.
