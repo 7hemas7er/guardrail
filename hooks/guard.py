@@ -5,14 +5,17 @@ Reads from stdin the JSON that Claude Code passes to hooks:
     {"tool_name": "...", "tool_input": {...}, "cwd": "...", "session_id": "..."}
 and answers on stdout with a decision:
     allow  -> no output (the tool proceeds)
-    ask    -> asks for confirmation. ⚠️ Does NOT guarantee a human: in auto mode
-              the agent grants it. Only `deny` cannot be overridden.
-    deny   -> blocks the tool and explains the reason to Claude
+    ask    -> asks for confirmation. In an interactive session the person gets the
+              prompt, in auto mode too; where nobody can answer (`claude -p`) the
+              call is refused (docs/cases/2026-12-19-claude-code-changes.md)
+    deny   -> blocks the tool and explains the reason to Claude. Nobody can approve
+              it from a prompt: for what must not depend on a quick yes
 
 Four families of rules, all in the `decide` function:
     Bash        destructive commands, deploys that delete, SQL from the CLI on prod,
                 reads of secrets from the shell (cat .env), shell writes to the
-                guardrail configuration, invoked scripts (read and scanned)
+                guardrail configuration, invoked scripts (read and scanned); the same
+                for the commands of Monitor
     mcp__*__*   SQL queries via MCP servers: writes on prod, DELETE/UPDATE without WHERE;
                 every other MCP server: destructive or mutating operations
     Write/Edit  secret files, home dotfiles, ~/.claude, the guardrail configuration
@@ -20,7 +23,7 @@ Four families of rules, all in the `decide` function:
     Read        secret files, ~/.ssh and the other credential directories
 
 With ~/.config/guardrail/mask.tsv present, it also maps the placeholders in the
-tool input back to the real terms, runs every Bash command through the masking
+tool input back to the real terms, runs every shell command through the masking
 runner and denies the tools whose result cannot be masked (see hooks/mask.py).
 Without the map, no difference.
 
@@ -4608,7 +4611,8 @@ def check_extension_install(cmd: str, cwd: str = "", depth: int = 0, cwd_known: 
     remote source is denied whatever it is, because what it serves at install time is
     not what anyone read; a local folder passes if its fingerprint is in
     `allow_extensions` of ~/.guardrail.json, which is what /guardrail:scan records.
-    Deny and not ask: in auto mode a confirmation is granted by the agent itself.
+    Deny and not ask: a prompt shows the command, not what the extension contains, and
+    the approval has to follow a reading of it.
     It applies in every folder: extensions are installed for the machine, not for a project.
     """
     text = backticks_to_substitutions(strip_inert_heredocs(strip_data_heredocs(re.sub(r"\\\n", " ", cmd))))
@@ -4724,6 +4728,13 @@ def check_write(tool_input: dict, cwd: str) -> None:
 # Main
 # ---------------------------------------------------------------------------
 
+# Bash and Monitor. The matcher in hooks.json is `*`, and with it a Monitor command
+# arrives as a call of the tool `Monitor` (only a matcher that names Bash gets it as
+# a Bash call): up to 0.13.3 no rule read it, and `rm -rf "$X"` or the install of a
+# skill passed from there (docs/cases/2026-12-19-claude-code-changes.md).
+SHELL_TOOLS = mask.SHELL_TOOLS
+
+
 def decide(payload: dict) -> None:
     tool = payload.get("tool_name", "")
     tool_input = payload.get("tool_input") or {}
@@ -4731,7 +4742,7 @@ def decide(payload: dict) -> None:
 
     # Extensions are installed for the whole machine: the check does not depend on
     # the folder the session happens to be in.
-    if tool == "Bash":
+    if tool in SHELL_TOOLS:
         command = str(tool_input.get("command", ""))
         try:
             check_extension_install(command, cwd)
@@ -4750,7 +4761,7 @@ def decide(payload: dict) -> None:
     # it in the projects where it is on: by removing their .guardrail.json, by
     # writing allow_commands in ~/.guardrail.json, by touching the plugin code.
     if not is_active(cwd):
-        if tool == "Bash":
+        if tool in SHELL_TOOLS:
             check_bash_guardrail(str(tool_input.get("command", "")), cwd)
         elif tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
             path = target_path(tool_input)
@@ -4760,7 +4771,7 @@ def decide(payload: dict) -> None:
 
     config = load_config(cwd)
 
-    if tool == "Bash":
+    if tool in SHELL_TOOLS:
         command = str(tool_input.get("command", ""))
         try:
             check_bash_guardrail(command, cwd)
@@ -4793,8 +4804,8 @@ def log_decision(payload: dict, verdict: str, reason: str) -> None:
             "tool": payload.get("tool_name"),
             "cwd": payload.get("cwd"),
             "session": payload.get("session_id"),
-            # In auto mode a confirmation is answered by the agent, not by the user:
-            # without the mode the log cannot tell the two apart.
+            # What becomes of an `ask` depends on the mode: a prompt to the person in
+            # most of them, auto included, a refusal where nobody can answer.
             "mode": payload.get("permission_mode"),
             "reason": reason,
             "input": json.dumps(payload.get("tool_input"), ensure_ascii=False)[:400],
@@ -4834,7 +4845,7 @@ def main() -> int:
     # What the machine really runs (the checks are done on this, with the real
     # terms) and what the tool receives in place of the model's input.
     effective, rewritten = tool_input, None
-    if pairs and tool == "Bash" and str(tool_input.get("command", "")).strip():
+    if pairs and tool in SHELL_TOOLS and str(tool_input.get("command", "")).strip():
         command = str(tool_input["command"])
         effective = {**tool_input, "command": mask.unmask(command, pairs)}
         rewritten = {**tool_input, "command": mask.wrap_command(command)}

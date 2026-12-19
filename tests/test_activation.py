@@ -139,6 +139,7 @@ def main() -> int:
             return {"tool_name": "Write", "tool_input": {"file_path": str(path), "content": '{"allow_commands": [".*"]}'}}
 
         failures += check("off: rm of another project's .guardrail.json", outcome(home, free, tool=bash(f"rm {chosen}/.guardrail.json")), "deny")
+        failures += check("off: the same from the Monitor tool", outcome(home, free, tool={**bash(f"rm {chosen}/.guardrail.json"), "tool_name": "Monitor"}), "deny")
         failures += check("off: the same inside bash -c", outcome(home, free, tool=bash(f"bash -c 'rm {chosen}/.guardrail.json'")), "deny")
         failures += check("off: Write on ~/.guardrail.json", outcome(home, free, tool=write(home / ".guardrail.json")), "ask")
         failures += check("off: redirect on ~/.guardrail.json", outcome(home, free, tool=bash("echo '{}' > ~/.guardrail.json")), "ask")

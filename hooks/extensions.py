@@ -56,6 +56,14 @@ IN_USE_NAME = re.compile(r"[1-9][0-9]{0,9}\Z")
 IN_USE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,31}\Z")
 IN_USE_TEXT = re.compile(r"[0-9A-Za-z:.+\-]{0,64}\Z")
 
+# Where Claude Code keeps what it downloads from the claude.ai account: one folder per
+# account in `~/.claude/skills/synced` and `~/.claude/plugins/synced`, and in it one
+# folder per extension, beside files of its own (a manifest, the time of the last sync)
+# that are rewritten at every sync. The name is reserved: Claude Code loads no skill
+# written by hand there.
+SYNCED = "synced"
+PLUGIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-]{0,63}\Z")
+
 # Launchers that download and run a package: `npx skills add …`.
 RUNNERS = {"npx": 0, "bunx": 0, "pnpx": 0, "pnpm": 1, "yarn": 1, "npm": 1, "bun": 1}
 RUNNER_SUBCOMMANDS = frozenset({"dlx", "exec", "x"})
@@ -581,27 +589,25 @@ def _clone(args: list[str], cwd: str, cwd_known: bool) -> Install | None:
 # ---------------------------------------------------------------------------
 
 def installed(exclude: Path | None = None) -> list[tuple[str, str, Path]]:
-    """[(kind, name, folder)] of the user-level skills and of the installed plugins.
+    """[(kind, name, folder)] of the user-level skills, of the installed plugins and of
+    what is synced from claude.ai (`<name>@synced`).
 
     Project skills (`<repo>/.claude/skills`) stay out: they arrive with the code and
     are reviewed with it. `exclude` is the plugin that is running this very check.
     """
     found: list[tuple[str, str, Path]] = []
     skills = claude_home() / "skills"
-    try:
-        names = sorted(os.listdir(skills))
-    except OSError:
-        names = []
-    for name in names:
-        folder = skills / name
-        if _is_dir(folder) and not name.startswith("."):
+    for name, folder in _subfolders(skills) or []:
+        if name.lower() != SYNCED:
             found.append(("skill", name, folder))
+    found += _synced("skill", skills / SYNCED)
     plugins = _read(claude_home() / "plugins" / "installed_plugins.json").get("plugins")
     for name in sorted(plugins) if isinstance(plugins, dict) else []:
         for record in plugins[name] if isinstance(plugins[name], list) else []:
             path = record.get("installPath") if isinstance(record, dict) else None
             if isinstance(path, str) and _is_dir(Path(path)):
                 found.append(("plugin", name, Path(path)))
+    found += _synced("plugin", claude_home() / "plugins" / SYNCED)
     if exclude is not None:
         try:
             own = exclude.resolve()
@@ -609,6 +615,52 @@ def installed(exclude: Path | None = None) -> list[tuple[str, str, Path]]:
             own = None
         found = [item for item in found if own is None or _resolved(item[2]) != own]
     return found
+
+
+def _subfolders(folder: Path) -> list[tuple[str, Path]] | None:
+    """The visible subfolders, by name. None if the folder cannot be listed."""
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return None
+    return [(name, folder / name) for name in names if not name.startswith(".") and _is_dir(folder / name)]
+
+
+def _synced(kind: str, root: Path) -> list[tuple[str, str, Path]]:
+    """The skills or the plugins synced from claude.ai, one by one.
+
+    Up to 0.13.3 `skills/synced` was taken for one skill: the files Claude Code rewrites
+    beside the skills changed its fingerprint at every sync (13 values in 12 days on one
+    machine), so it was reported again and again and no approval could hold. The plugins
+    were not seen at all: they have no record in installed_plugins.json.
+
+    A folder that cannot be listed is returned as it is: it gets no fingerprint, and is
+    reported. The copy of an older version, kept while a session uses it, counts too.
+    """
+    if not _is_dir(root):
+        return []
+    accounts = _subfolders(root)
+    if accounts is None:
+        return [(kind, SYNCED, root)]
+    found = []
+    for _, account in accounts:
+        folders = _subfolders(account)
+        if folders is None:
+            found.append((kind, SYNCED, account))
+            continue
+        for name, folder in folders:
+            found.append((kind, f"{_synced_name(kind, name, folder)}@{SYNCED}", folder))
+    return found
+
+
+def _synced_name(kind: str, name: str, folder: Path) -> str:
+    """A plugin's folder may be called by an id: the name is in its manifest. It ends up
+    in the agent's context, so only a plain word is taken from there."""
+    if kind == "plugin":
+        declared = _read(folder / ".claude-plugin" / "plugin.json").get("name")
+        if isinstance(declared, str) and PLUGIN_NAME.match(declared):
+            return declared
+    return name
 
 
 def _is_dir(path: Path) -> bool:

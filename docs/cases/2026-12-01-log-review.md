@@ -210,6 +210,8 @@ An automated security review of the commit found five more points, pinned as
   `az containerapp update … -n app-prod` got its confirmation and ran a
   minute later in a session in auto mode: the log could not say who answered.
   `/guardrail:log` now flags the confirmations given in auto mode.
+  *Correction, 2026-12-19: in auto mode a confirmation goes to the person, see
+  [2026-12-19](2026-12-19-claude-code-changes.md). The flag is gone.*
 
 ## Left as it is
 

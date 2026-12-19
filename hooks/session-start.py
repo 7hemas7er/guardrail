@@ -168,7 +168,9 @@ try:
     new = [(key, text) for key, text in notices(cwd) if key not in seen]
     # Applies in every folder, active or not: extensions belong to the machine.
     found, failed = extension_notices()
-    fresh = [(key, label) for key, label in found if key not in seen]
+    # One line per content, and one name per extension: a plugin synced from claude.ai
+    # keeps the folder of its older version while a session uses it.
+    fresh = list({key: label for key, label in found if key not in seen}.items())
     if failed:
         # Without a key: repeated at every session for as long as the inventory fails,
         # rather than an error that silences the notice (security review, 2026-12-01).
@@ -178,7 +180,7 @@ try:
             "plugins installed by hand were not looked at. `/guardrail:scan` without arguments lists them.",
         ))
     if fresh:
-        labels = [label for _, label in fresh]
+        labels = list(dict.fromkeys(label for _, label in fresh))
         listed = ", ".join(labels[:12]) + (f" and {len(labels) - 12} more" if len(labels) > 12 else "")
         new.append((
             "",
