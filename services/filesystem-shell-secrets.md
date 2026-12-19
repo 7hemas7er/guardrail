@@ -192,8 +192,8 @@ received a block cannot loosen on its own the rules that bind it (rule 8).
 
 Removing `.guardrail.json` is a block and not a confirmation because, since
 0.10, that file is what turns guardrail on in the project: without it, the
-hook checks nothing any more. A confirmation in auto mode is granted by the
-agent, and switching off the rules that bind it cannot be its decision.
+hook checks nothing any more. Switching off every rule at once must not depend
+on a yes given to one prompt among others: the user does it, outside the session.
 Modifying it stays a confirmation: any content, even `{}`, leaves it on.
 
 These rules on the configuration and on the code of guardrail hold even in the

@@ -70,9 +70,9 @@ It holds under these conditions, all of them necessary.
   [`examples/clone-prod-to-local.sh`](../examples/clone-prod-to-local.sh).
 - **Declare it in `ask_commands`** inside `.guardrail.json`: every clone asks
   for confirmation, without anyone having to touch the rules on the production
-  database. ⚠️ In auto mode that confirmation is granted by the agent: if the
-  clone must go through a human no matter what, the entry goes in
-  `deny_commands` and a person launches it outside the session.
+  database. The person answers it, in auto mode too. If the clone must never
+  start from a session, the entry goes in `deny_commands` and a person launches
+  it outside.
 
 ## What the hook enforces
 
@@ -139,8 +139,7 @@ end up in the transcript and in the log: if they are personal data, rule 7
 applies, and the query is looked at, not copied elsewhere.
 
 On production the outcome is **BLOCK**, not confirmation, even when the query
-would seem harmless. In auto mode the confirmation is granted by the agent: if
-the decision must be a human's, the only outcome that cannot be overridden is
-the block. To get going again: rewrite the query without comments and with the
+would seem harmless: the hook could not tell what the query does, and a prompt
+would ask the person to tell it at a glance. To get going again: rewrite the query without comments and with the
 literals closed, so it is recognized as a read; if it really must write, an
 operator runs it.

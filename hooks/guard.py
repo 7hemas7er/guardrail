@@ -5,9 +5,11 @@ Reads from stdin the JSON that Claude Code passes to hooks:
     {"tool_name": "...", "tool_input": {...}, "cwd": "...", "session_id": "..."}
 and answers on stdout with a decision:
     allow  -> no output (the tool proceeds)
-    ask    -> asks for confirmation. ⚠️ Does NOT guarantee a human: in auto mode
-              the agent grants it. Only `deny` cannot be overridden.
-    deny   -> blocks the tool and explains the reason to Claude
+    ask    -> asks for confirmation. In an interactive session the person gets the
+              prompt, in auto mode too; where nobody can answer (`claude -p`) the
+              call is refused (docs/cases/2026-12-19-claude-code-changes.md)
+    deny   -> blocks the tool and explains the reason to Claude. Nobody can approve
+              it from a prompt: for what must not depend on a quick yes
 
 Four families of rules, all in the `decide` function:
     Bash        destructive commands, deploys that delete, SQL from the CLI on prod,
@@ -4609,7 +4611,8 @@ def check_extension_install(cmd: str, cwd: str = "", depth: int = 0, cwd_known: 
     remote source is denied whatever it is, because what it serves at install time is
     not what anyone read; a local folder passes if its fingerprint is in
     `allow_extensions` of ~/.guardrail.json, which is what /guardrail:scan records.
-    Deny and not ask: in auto mode a confirmation is granted by the agent itself.
+    Deny and not ask: a prompt shows the command, not what the extension contains, and
+    the approval has to follow a reading of it.
     It applies in every folder: extensions are installed for the machine, not for a project.
     """
     text = backticks_to_substitutions(strip_inert_heredocs(strip_data_heredocs(re.sub(r"\\\n", " ", cmd))))
@@ -4801,8 +4804,8 @@ def log_decision(payload: dict, verdict: str, reason: str) -> None:
             "tool": payload.get("tool_name"),
             "cwd": payload.get("cwd"),
             "session": payload.get("session_id"),
-            # In auto mode a confirmation is answered by the agent, not by the user:
-            # without the mode the log cannot tell the two apart.
+            # What becomes of an `ask` depends on the mode: a prompt to the person in
+            # most of them, auto included, a refusal where nobody can answer.
             "mode": payload.get("permission_mode"),
             "reason": reason,
             "input": json.dumps(payload.get("tool_input"), ensure_ascii=False)[:400],

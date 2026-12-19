@@ -2,7 +2,7 @@
 
 The question was whether guardrail is still current after the releases of the
 autumn. Compared with Claude Code 2.1.353: its changelog, the pages on hooks,
-permission modes, tools, skills and plugins of its documentation, and four trial
+permission modes, tools, skills and plugins of its documentation, and three trial
 sessions with a hook that writes down what it receives. Not a log review: no
 transcript was replayed.
 
@@ -41,3 +41,48 @@ arrived with the placeholder.
 are not judged. The rules read the syntax of a POSIX shell (in PowerShell the
 backtick is an escape, `Remove-Item` is the `rm`), so it needs rules of its own,
 not one more name in the list.
+
+## 2. In auto mode the person answers a confirmation, not the agent
+
+Guardrail said the opposite everywhere: in the README, in `AGENTS.md`, in the
+service files, in `/guardrail:log`, and as the conclusion of the review of
+2026-12-15 ("the confirmations were granted by the agent"). That came from the
+`mode: auto` of the log lines, which says in what mode the session was and not who
+answered.
+
+What Claude Code does with the `ask` of a PreToolUse hook in auto mode:
+
+- **Documentation**: it "normally sends the tool call to the permission prompt",
+  and the classifier does not decide it. For a call that Claude Code's own checks
+  flag too (a protected path, a command that asks to leave the sandbox) the
+  classifier can refuse before the prompt appears; if it approves, the prompt still
+  comes.
+- **Changelog**: 2.1.211, of 2026-07-15, "Fixed auto mode overriding a PreToolUse
+  hook's `ask` decision for unsandboxed Bash". Before that release the old sentence
+  was true for those commands. Guardrail was born in September.
+- **Trial, interactive**: 2.1.353, auto mode, a hook that answers `ask` to
+  `echo ask-probe`. The prompt appeared, with the reason of the hook, and the
+  command waited.
+- **Trial, `claude -p`**: same hook. The command did not run. The one without an
+  `ask` did.
+
+**Change**: the sentences, and what `/guardrail:log` concludes from the mode. No
+rule changes its outcome. The blocks that had "the agent would grant it" as their
+reason were read again, and each has one that holds:
+
+| Block | Why not a confirmation |
+|---|---|
+| install of an extension not approved | the prompt shows the command, not what the extension contains |
+| removal of `.guardrail.json` | it switches off every rule at once |
+| a query on production the hook cannot read | the person would have to judge at a glance what the hook could not |
+
+Whether some of them, or some `deny_commands` of a project, should become
+confirmations now that a person answers is a decision for whoever owns the rule.
+
+**Not settled**: `bypassPermissions`. The documentation lists what still prompts
+in that mode, and the `ask` of a hook is not in the list. Not tried.
+
+**A limit of both outcomes**: a mod (a plugin that hooks Claude Code itself) can
+approve a call that a PreToolUse hook blocked or put up for confirmation. Claude
+Code prevents it only where its built-in guard loads: with managed settings, a
+`managed-mcp.json`, or a Team or Enterprise login.

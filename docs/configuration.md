@@ -75,8 +75,9 @@ What the hook does with it, in every folder, active or not:
 | `claude plugin update`, `claude plugin marketplace update`, `npx skills update` | blocked: an update is new content, and goes through `/guardrail:scan` again |
 | `git clone <url>` straight into a `.claude/skills` folder | blocked |
 
-The outcome is a block and not a confirmation because in auto mode a
-confirmation is granted by the agent itself.
+The outcome is a block and not a confirmation because a prompt shows the command,
+not what the extension contains: the approval has to follow a reading of it, and
+`/guardrail:scan` is where that happens.
 
 `allow_extensions` counts **only in `~/.guardrail.json`**. A project's
 `.guardrail.json` arrives with the project: if it counted, a cloned repository
