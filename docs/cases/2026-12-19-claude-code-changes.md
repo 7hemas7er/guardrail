@@ -119,6 +119,39 @@ through no hook. `/guardrail:scan` says how to turn the sync off.
 The layout of those folders is not documented beyond their path. If it changes, the
 likely effect is a folder reported with an odd name, not one left out in silence.
 
+## 4. A script too large to be read passed in silence
+
+Found by the CI of this very change. "sourcing nvm is still subject to
+deny_commands" had passed on `main` on 2026-12-15 and failed on 2026-12-19, with the
+hook of `main` too. Between the two runs GitHub's image went from nvm 0.41.0 to
+0.42.0, and `nvm.sh` from 241,473 to 286,963 bytes. The hook left out, without a
+word, every script above 262,144.
+
+- **Not only nvm.** The fixture `dangerous.sh`, which asks for a confirmation, passed
+  once padded to 300 KiB.
+- **A higher limit is not the answer.** Several rules look from every position to the
+  end of the text, so their cost grows with the square of the size. A 200 KiB script,
+  below the limit, took 16 to 20 seconds on a small machine (2 to 3 on a faster one).
+  The hook has 10: past them Claude Code cancels it and the call goes on, so that
+  script passed too.
+
+**Change** (`in_time`, `check_unscanned`): a script that is not read to the end, for
+its size or because the time is over, asks for a confirmation and says why. The
+project's `deny_commands` are still looked for, up to 2 MiB, and still block. An
+approval by fingerprint exempts the script, and the init scripts of the version
+managers keep counting as approved. A compiled program launched directly is not a
+script, as before.
+
+**Effect on the sessions of two machines**: of about 79,000 shell commands, the
+scripts over the limit still on disk were launched 8 times, all the same Python file.
+
+**Left as it is**:
+
+- Where guardrail is off nothing asks.
+- A large script launched by another script, or inside `bash -c "…"`, is not reported:
+  the scan of the content has always stopped at the scripts the line itself launches.
+- Windows has no such timer: there the size limit applies, the time limit does not.
+
 ## Found on the way
 
 - `tests/test_extensions.py` fails in three points with Python 3.13, before this

@@ -48,7 +48,10 @@ List, with the line number, every command the hook would stop: recursive `rm`,
 `--delete`, `prune`, write SQL, reads of secrets, `sudo`, `curl | sh`. Then:
 
 - **No such command**: the script needs no approval, because it produces no
-  confirmation. Say so and stop without writing anything.
+  confirmation. Say so and stop without writing anything. The exception is a script
+  over 256 KiB, or one the hook said it had no time to check: it asks whatever it
+  contains, so go on. You are reading in place of the hook: read all of it, in parts,
+  and tell the user how much there is. Over 2 MiB an entry exempts nothing: stop.
 - **A command present in `deny_commands`**: it is not approved. `deny_commands`
   wins even inside an approved script, so the entry would be useless and
   misleading. Explain and stop.

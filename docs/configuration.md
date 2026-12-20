@@ -32,6 +32,10 @@ can say. `deny_commands` still wins: a forbidden command stays forbidden even
 inside an approved script, and the exemption covers only the content scan, not
 the command that launches it (`rm -rf "$X" && bash build.sh` stays blocked).
 
+A script over 256 KiB, or one the hook has no time to scan, asks for a confirmation
+whatever it contains, because nobody read it. The same entry exempts it; above 2 MiB
+nothing does. The init scripts of the version managers (`~/.nvm/nvm.sh`) need no entry.
+
 ## Agent extensions: `allow_extensions`
 
 A skill or a plugin is instructions and code the agent obeys in every later

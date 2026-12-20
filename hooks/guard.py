@@ -45,9 +45,11 @@ import json
 import os
 import re
 import shlex
+import signal
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -218,8 +220,16 @@ def exposed_query(sql: str, limit: int = 300) -> str:
         clean = f"{clean[:limit]}… (+{len(clean) - limit} characters)"
     return clean
 
-# Maximum size of an invoked script that the hook agrees to read.
+# Maximum size of an invoked script that the hook scans with every rule. Above it, and
+# up to the second limit, it only looks for the project's deny_commands.
 SCRIPT_MAX_BYTES = 256 * 1024
+SCRIPT_SEARCH_MAX_BYTES = 2 * 1024 * 1024
+# Claude Code gives the hook 10 s (hooks/hooks.json), then cancels it and the call goes
+# on: a script still being read at that point passes unseen. Seconds from the start by
+# which the scan of the scripts, and then the search for deny_commands, must be over.
+SCAN_SECONDS = 7.0
+SEARCH_SECONDS = 8.5
+STARTED = time.monotonic()
 
 
 def _read_json(path: Path) -> dict:
@@ -3490,11 +3500,54 @@ def env_manager_init(path: Path) -> bool:
     return any(rel is not None and rel.as_posix() in ENV_MANAGER_INIT_HOME for rel in candidates)
 
 
-def invoked_scripts(text: str, cwd: str, kinds: dict[Path, str] | None = None) -> list[Path]:
+class OutOfTime(BaseException):
+    """Raised by the timer of `in_time`. Not an Exception: no handler on the way must
+    take it for an error of its own."""
+
+
+def in_time(work: Callable[[], None], until: float) -> bool:
+    """Runs `work` and says whether it was over `until` seconds from the start of the hook.
+
+    Several rules look from every position to the end of the text, so their cost grows
+    with the square of the size: on a small machine a 200 KiB script took 16 to 20 s
+    (2026-12-20). Inside another call the outer timer rules. Where there is no
+    setitimer (Windows) `work` just runs.
+    """
+    if not hasattr(signal, "setitimer") or signal.getitimer(signal.ITIMER_REAL)[0]:
+        work()
+        return True
+
+    def expired(*_: object) -> None:
+        raise OutOfTime
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, max(until - (time.monotonic() - STARTED), 0.01))
+        work()
+        return True
+    except OutOfTime:
+        return False
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def compiled_program(path: Path) -> bool:
+    """`./.venv/bin/python`, `./node_modules/.bin/esbuild`: a program, not a script. A
+    script with data glued to its end (a self-extracting installer) has a shebang."""
+    with open(path, "rb") as handle:
+        head = handle.read(8192)
+    return b"\0" in head and not head.startswith(b"#!")
+
+
+def invoked_scripts(
+    text: str, cwd: str, kinds: dict[Path, str] | None = None, large: list[Path] | None = None
+) -> list[Path]:
     """The scripts the command runs. `kinds`, if given, is filled with how each one
     is run: "shell" (sh/bash/zsh…, `source`, `.`), "other" (python, node, php…),
     "direct" (`./x`: the shebang decides) or "init" (a version manager's init
-    script, sourced from where it is installed)."""
+    script, sourced from where it is installed). Those above SCRIPT_MAX_BYTES are not
+    in the list: they go to `large`, if given."""
     found: list[Path] = []
     for regex in (SCRIPT_BY_INTERPRETER, SCRIPT_DIRECT, SCRIPT_SOURCED):
         for match in regex.finditer(text):
@@ -3513,8 +3566,15 @@ def invoked_scripts(text: str, cwd: str, kinds: dict[Path, str] | None = None) -
             if regex is SCRIPT_SOURCED and env_manager_init(path):
                 kind = "init"
             try:
-                if path.is_file() and path.stat().st_size <= SCRIPT_MAX_BYTES and path not in found:
-                    found.append(path)
+                if not path.is_file():
+                    continue
+                where = found
+                if path.stat().st_size > SCRIPT_MAX_BYTES:
+                    if large is None or (kind == "direct" and compiled_program(path)):
+                        continue
+                    where = large
+                if path not in where:
+                    where.append(path)
                     if kinds is not None:
                         kinds[path] = kind
             except OSError:
@@ -3623,6 +3683,64 @@ def is_shell_script(path: Path, content: str, kind: str = "direct") -> bool:
     return suffix not in NON_SHELL_SUFFIXES
 
 
+def approval_note(approval: str, path: Path) -> str:
+    """Why an entry of allow_scripts for this script did not exempt it."""
+    if approval == "changed":
+        return (
+            f" WARNING: {path.name} is in allow_scripts, but its content is no longer the approved "
+            "one — the fingerprint in .guardrail.json does not match."
+        )
+    if approval == "no-fingerprint":
+        return (
+            f" Note: the allow_scripts entry for {path.name} does not declare a sha256, so it "
+            "exempts nothing. Add the fingerprint of the script you read."
+        )
+    return ""
+
+
+def check_unscanned(path: Path, kind: str, why: str, config: dict) -> str:
+    """A script the rules did not read, for its size or for lack of time: the reason to
+    ask for a confirmation, or "" if there is none.
+
+    Up to 0.13.3 such a script passed without a word: a fixture that asks for a
+    confirmation, padded to 300 KiB, was let through (2026-12-20). It came out when
+    nvm 0.42.0 brought nvm.sh from 241 to 287 KB, and the project's deny_commands
+    stopped applying to it. They are still looked for, which costs little. The other
+    rules are not: only a person, or an approval tied to the content, answers for them.
+    """
+    approval = "no"
+    searched = False
+
+    def search() -> None:
+        nonlocal approval, searched
+        content = path.read_text(encoding="utf-8", errors="replace")
+        shell = is_shell_script(path, content, "shell" if kind == "init" else kind)
+        code = re.sub(r"\\\n", " ", without_comment_lines(content, path, shell))
+        code = strip_interpreter_heredocs(strip_data_heredocs(code))
+        if pattern := matches_any(config["deny_commands"], project_rules_text(strip_commit_messages(code))):
+            deny(
+                f"the script {path.name} contains a forbidden command: command forbidden by the project "
+                f"configuration (.guardrail.json, rule {pattern!r})."
+            )
+        approval = "yes" if kind == "init" else script_approved(path, content, config)
+        searched = True
+
+    try:
+        if path.stat().st_size <= SCRIPT_SEARCH_MAX_BYTES:
+            in_time(search, SEARCH_SECONDS)
+    except OSError:
+        pass
+    if approval == "yes":
+        return ""
+    advice = "If it is launched often, /guardrail:approve ties an approval to its content."
+    if not searched:
+        advice = "Not even the project's deny_commands were looked for, so no approval can exempt it."
+    return (
+        f"the script {path.name} was not checked: {why}. Read it, show the user what it does, "
+        f"and let them decide. {advice}{approval_note(approval, path)}"
+    )
+
+
 def check_scripts(text: str, config: dict, cwd: str) -> None:
     """A launched script is a command the hook would otherwise not see.
 
@@ -3633,9 +3751,14 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
     2026-10-05 `python3 tools/deploy-ftp.py --dry-run x` (and `--help`) was denied
     because the usage text of the script quoted its own forbidden flag, nine
     times, until the agent gave up on the deploy altogether.
+
+    A script that is not read to the end, because it is too large or the time is over,
+    asks for a confirmation (check_unscanned): after the others, which may block.
     """
     kinds: dict[Path, str] = {}
-    for path in invoked_scripts(text, cwd, kinds):
+    large: list[Path] = []
+    unscanned: list[tuple[Path, str]] = []
+    for path in invoked_scripts(text, cwd, kinds, large):
         try:
             content = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -3647,8 +3770,10 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
         approval = "yes" if kind == "init" else script_approved(path, content, config)
         shell = is_shell_script(path, content, "shell" if kind == "init" else kind)
         rules = config if shell else {**config, "ask_commands": []}
+        code = without_comment_lines(content, path, shell)
         try:
-            check_bash(without_comment_lines(content, path, shell), rules, cwd, depth=1)
+            if not in_time(lambda: check_bash(code, rules, cwd, depth=1), SCAN_SECONDS):
+                unscanned.append((path, f"reading its {len(content) // 1024} KiB takes longer than the hook has"))
         except Decision as found:
             # `deny_commands` is not exempted: it is the "this is never launched"
             # list, and applies even inside an approved script. The same for the
@@ -3657,21 +3782,16 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
                 deny(f"the script {path.name} contains a forbidden command: {found.reason}")
             if approval == "yes":
                 continue
-            warning = ""
-            if approval == "changed":
-                warning = (
-                    f" WARNING: {path.name} is in allow_scripts, but its content is no longer the approved "
-                    "one — the fingerprint in .guardrail.json does not match."
-                )
-            elif approval == "no-fingerprint":
-                warning = (
-                    f" Note: the allow_scripts entry for {path.name} does not declare a sha256, so it "
-                    "exempts nothing. Add the fingerprint of the script you read."
-                )
             ask(
                 f"the script {path.name} contains a command that guardrail would block if launched "
-                f"directly — {found.reason} Read it, show it to the user, and let them decide.{warning}"
+                f"directly — {found.reason} Read it, show it to the user, and let them decide."
+                f"{approval_note(approval, path)}"
             )
+    limit = SCRIPT_MAX_BYTES // 1024
+    unscanned += [(path, f"it is over the {limit} KiB the hook reads") for path in large]
+    reasons = [check_unscanned(path, kinds.get(path, "direct"), why, config) for path, why in unscanned]
+    for reason in filter(None, reasons):
+        ask(reason)
 
 
 # ---------------------------------------------------------------------------
@@ -4591,7 +4711,8 @@ def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0) -> None:
         except (OSError, UnicodeDecodeError):
             continue
         try:
-            check_bash_guardrail(content, cwd, depth + 1)
+            # Out of time: where the project is active, check_scripts says so.
+            in_time(lambda: check_bash_guardrail(content, cwd, depth + 1), SCAN_SECONDS)
         except Decision as found:
             if found.verdict == "deny":
                 deny(f"the script {path.name} contains a forbidden command: {found.reason}")

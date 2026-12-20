@@ -8,6 +8,7 @@ after a `cd` out of the project. Where it is off, only the rules that protect
 guardrail itself apply, plus masking, which applies wherever the map exists.
 Exits 1 at the first failure.
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -20,14 +21,19 @@ GUARD = ROOT / "hooks" / "guard.py"
 FORBIDDEN = {"tool_name": "Bash", "tool_input": {"command": 'rm -rf "$GUARDRAIL_CANARY"'}}
 
 
-def outcome(home: Path, cwd: Path, project: Path | None = None, mask_map: Path | None = None, tool: dict = FORBIDDEN) -> str:
+# The hook with no time to scan a script: what it answers when a slow machine runs out of it.
+NO_TIME = ("-c", f"import sys; sys.path.insert(0, {str(GUARD.parent)!r}); import guard; guard.SCAN_SECONDS = 0.0; sys.exit(guard.main())")
+
+
+def outcome(home: Path, cwd: Path, project: Path | None = None, mask_map: Path | None = None, tool: dict = FORBIDDEN,
+            hook: tuple[str, ...] = (str(GUARD),)) -> str:
     env = dict(os.environ, HOME=str(home), GUARDRAIL_MASK_MAP=str(mask_map or home / "no-map.tsv"), GUARDRAIL_LOG=os.devnull)
     for key in ("GUARDRAIL_CONFIG", "GUARDRAIL_DISABLE", "CLAUDE_PROJECT_DIR"):
         env.pop(key, None)
     if project:
         env["CLAUDE_PROJECT_DIR"] = str(project)
     proc = subprocess.run(
-        [sys.executable, str(GUARD)],
+        [sys.executable, *hook],
         input=json.dumps({**tool, "cwd": str(cwd), "session_id": "test"}),
         capture_output=True,
         text=True,
@@ -46,6 +52,78 @@ def check(name: str, got: str, expected: str) -> int:
     ok = got == expected
     print(f"{'ok  ' if ok else 'FAIL'}  expected={expected:<5} got={got:<5}  {name}")
     return 0 if ok else 1
+
+
+def unscanned_scripts(home: Path, free: Path) -> int:
+    """A script the hook does not read to the end asks for a confirmation instead of
+    passing unseen (2026-12-20: nvm 0.42.0 brought nvm.sh over the limit, and the case
+    that expects deny_commands to apply to it failed)."""
+    failures = 0
+    project = home / "large"
+    (project / ".git").mkdir(parents=True)
+    dangerous = (ROOT / "tests" / "fixtures" / "dangerous.sh").read_text(encoding="utf-8")
+
+    def configure(*approved: Path) -> None:
+        entries = [{"path": rf"{p.stem}\{p.suffix}$", "sha256": hashlib.sha256(p.read_bytes()).hexdigest()} for p in approved]
+        config = {"deny_commands": [r"forbidden-tool\b"], "allow_scripts": entries}
+        (project / ".guardrail.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def script(name: str, body: str, kib: int = 300, line: str = "echo padding\n", where: Path = project) -> Path:
+        made = where / name
+        made.parent.mkdir(parents=True, exist_ok=True)
+        made.write_text(body + line * (kib * 1024 // len(line)), encoding="utf-8")
+        return made
+
+    def run(command: str, cwd: Path = project, **more: object) -> str:
+        return outcome(home, cwd, tool={"tool_name": more.pop("tool", "Bash"), "tool_input": {"command": command}}, **more)
+
+    configure()
+    script("small.sh", dangerous, kib=0)
+    script("padded.sh", dangerous)
+    plain = script("plain.sh", "#!/bin/sh\n")
+    failures += check("small script with a forbidden rsync: asks", run("bash small.sh"), "ask")
+    failures += check("large script: the same one, padded, asks too", run("bash padded.sh"), "ask")
+    failures += check("large script: asks whatever it holds, it was not read", run("bash plain.sh"), "ask")
+    failures += check("large script: asks from the Monitor tool", run("bash plain.sh", tool="Monitor"), "ask")
+    failures += check("large script: the syntax check runs nothing", run("bash -n plain.sh"), "allow")
+    script("plain.sh", "#!/bin/sh\n", where=free)
+    failures += check("large script: where guardrail is off it passes", run("bash plain.sh", cwd=free), "allow")
+
+    configure(plain)
+    failures += check("large script: approved by fingerprint, passes", run("bash plain.sh"), "allow")
+    script("plain.sh", "#!/bin/sh\necho changed\n")
+    failures += check("large script: changed after the approval, asks", run("bash plain.sh"), "ask")
+    forbidden = script("forbidden.sh", "#!/bin/sh\nforbidden-tool --now\n")
+    comment = script("comment.sh", "#!/bin/sh\n# never run forbidden-tool from here\n")
+    usage = script("usage.py", '"""Use it in place of forbidden-tool."""\n', line="x = 1\n")
+    huge = script("huge.sh", "#!/bin/sh\n", kib=2100)
+    configure(forbidden, comment, usage, huge)
+    failures += check("large script: deny_commands applies, approved or not", run("bash forbidden.sh"), "deny")
+    failures += check("large script: a comment is not a command", run("bash comment.sh"), "allow")
+    failures += check("large script: nor is a Python docstring", run("python3 usage.py"), "allow")
+    failures += check("large script: beyond 2 MiB not even an approval is looked at", run("bash huge.sh"), "ask")
+    failures += check("large script: the block of another one wins", run("bash plain.sh; bash forbidden.sh"), "deny")
+
+    (project / "program").write_bytes(b"\x7fELF\x02\x01\x01\0" + b"\0" * 300 * 1024)
+    (project / "installer.run").write_bytes(b"#!/bin/sh\ntail -n +3 $0\nexit\n" + b"\0" * 300 * 1024)
+    failures += check("large file: a compiled program is not a script", run("./program --version"), "allow")
+    failures += check("large file: a self-extracting installer is", run("./installer.run"), "ask")
+
+    # The init script of a version manager counts as approved, at any size the hook searches.
+    script(".nvm/nvm.sh", dangerous, where=home)
+    failures += check("large nvm.sh: sourcing it asks nothing", run("source ~/.nvm/nvm.sh && node --version"), "allow")
+    script(".nvm/nvm.sh", "forbidden-tool\n", where=home)
+    failures += check("large nvm.sh: deny_commands applies to it", run("source ~/.nvm/nvm.sh && node --version"), "deny")
+
+    # Below the limit, but the time is over before the scan is.
+    slow = script("slow.sh", "#!/bin/sh\n", kib=200)
+    failures += check("no time to scan a script: asks", run("bash slow.sh", hook=NO_TIME), "ask")
+    configure(slow)
+    failures += check("no time to scan a script: approved, passes", run("bash slow.sh", hook=NO_TIME), "allow")
+    slow = script("slow.sh", "#!/bin/sh\nforbidden-tool\n", kib=200)
+    configure(slow)
+    failures += check("no time to scan a script: deny_commands applies", run("bash slow.sh", hook=NO_TIME), "deny")
+    return failures
 
 
 def git(*args: str, cwd: Path) -> None:
@@ -217,6 +295,7 @@ def main() -> int:
         failures += check("link to /dev/null in place of the .guardrail.json: stays on", outcome(home, linked_null), "deny")
 
         failures += worktrees(home)
+        failures += unscanned_scripts(home, free)
 
         (base / "mask.tsv").write_text("warehouse\tsite1\n", encoding="utf-8")
         od = {"tool_name": "Bash", "tool_input": {"command": "od -c note.txt"}}
