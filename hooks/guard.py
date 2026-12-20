@@ -3532,12 +3532,15 @@ def in_time(work: Callable[[], None], until: float) -> bool:
         signal.signal(signal.SIGALRM, previous)
 
 
-def compiled_program(path: Path) -> bool:
+def is_compiled(data: bytes) -> bool:
     """`./.venv/bin/python`, `./node_modules/.bin/esbuild`: a program, not a script. A
     script with data glued to its end (a self-extracting installer) has a shebang."""
+    return b"\0" in data[:8192] and not data.startswith(b"#!")
+
+
+def compiled_program(path: Path) -> bool:
     with open(path, "rb") as handle:
-        head = handle.read(8192)
-    return b"\0" in head and not head.startswith(b"#!")
+        return is_compiled(handle.read(8192))
 
 
 def invoked_scripts(
@@ -3582,7 +3585,35 @@ def invoked_scripts(
     return found
 
 
-def script_approved(path: Path, content: str, config: dict) -> str:
+def read_script(path: Path, kind: str = "") -> tuple[str, frozenset[str]] | None:
+    """The text of a script and its fingerprints; None if there is nothing to judge: a
+    file that cannot be read, or a compiled program launched directly.
+
+    Not every script is UTF-8, and the shell does not care: until 2026-12-20 one Latin-1
+    letter in a comment was enough for a script to pass unread. The bytes
+    that are not UTF-8 become a replacement character: no rule is about them.
+
+    The fingerprint is the one `sha256sum` prints. For a UTF-8 file that of the text
+    with its line endings as `\\n` counts too: the same script checked out on Windows.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    fingerprints = {hashlib.sha256(data).hexdigest()}
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        if kind == "direct" and is_compiled(data):
+            return None
+        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    else:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        fingerprints.add(hashlib.sha256(text.encode("utf-8")).hexdigest())
+    return text, frozenset(fingerprints)
+
+
+def script_approved(path: Path, fingerprints: frozenset[str], config: dict) -> str:
     """Is the script in `allow_scripts` of `.guardrail.json`?
 
     Four answers: "yes" (path and fingerprint match), "changed" (the path was
@@ -3594,7 +3625,6 @@ def script_approved(path: Path, content: str, config: dict) -> str:
     between "I have read this script" and "I trust this file forever", and
     2026-09-11 was born from a deploy script nobody had reread.
     """
-    fingerprint = hashlib.sha256(content.encode("utf-8")).hexdigest()
     outcome = "no"
     for entry in config["allow_scripts"]:
         if isinstance(entry, str):
@@ -3609,7 +3639,7 @@ def script_approved(path: Path, content: str, config: dict) -> str:
         if not declared:
             outcome = "no-fingerprint"
             continue
-        if declared == fingerprint:
+        if declared in fingerprints:
             return "yes"
         outcome = "changed"
     return outcome
@@ -3713,7 +3743,9 @@ def check_unscanned(path: Path, kind: str, why: str, config: dict) -> str:
 
     def search() -> None:
         nonlocal approval, searched
-        content = path.read_text(encoding="utf-8", errors="replace")
+        if (script := read_script(path)) is None:
+            return
+        content, fingerprints = script
         shell = is_shell_script(path, content, "shell" if kind == "init" else kind)
         code = re.sub(r"\\\n", " ", without_comment_lines(content, path, shell))
         code = strip_interpreter_heredocs(strip_data_heredocs(code))
@@ -3722,7 +3754,7 @@ def check_unscanned(path: Path, kind: str, why: str, config: dict) -> str:
                 f"the script {path.name} contains a forbidden command: command forbidden by the project "
                 f"configuration (.guardrail.json, rule {pattern!r})."
             )
-        approval = "yes" if kind == "init" else script_approved(path, content, config)
+        approval = "yes" if kind == "init" else script_approved(path, fingerprints, config)
         searched = True
 
     try:
@@ -3759,15 +3791,14 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
     large: list[Path] = []
     unscanned: list[tuple[Path, str]] = []
     for path in invoked_scripts(text, cwd, kinds, large):
-        try:
-            content = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
         kind = kinds.get(path, "direct")
+        if (script := read_script(path, kind)) is None:
+            continue
+        content, fingerprints = script
         # A version manager's init script counts as read and approved: the project's
         # deny_commands and the removal of .guardrail.json still apply to it, the
         # confirmations on its own `rm -rf "${NVM_DIR}/…"` do not.
-        approval = "yes" if kind == "init" else script_approved(path, content, config)
+        approval = "yes" if kind == "init" else script_approved(path, fingerprints, config)
         shell = is_shell_script(path, content, "shell" if kind == "init" else kind)
         rules = config if shell else {**config, "ask_commands": []}
         code = without_comment_lines(content, path, shell)
@@ -3808,7 +3839,7 @@ SSH_VALUE_FLAGS = frozenset({"-o", "-p", "-i", "-l", "-F", "-b", "-c", "-D", "-E
 MAX_DEPTH = 4
 
 
-def inline_shell_payloads(text: str) -> list[str]:
+def inline_shell_payloads(text: str, remote: bool = True) -> list[str]:
     """The code passed to a shell as a string: `bash -c "…"`, `sh -c '…'`,
     `eval …`, `ssh host "…"`.
 
@@ -3817,6 +3848,8 @@ def inline_shell_payloads(text: str) -> list[str]:
     did not look. The recursion starts only if the interpreter is really
     invoked: in `grep -n "bash -c \\"rm -rf\\""` the command is `grep`, and
     nothing happens — the defence from the false positive of 2026-09-17 stays.
+
+    `remote=False` leaves out what ssh runs on another machine.
     """
     lexer = shlex.shlex(text.replace("\n", " ; "), punctuation_chars=True, posix=True)
     lexer.whitespace_split = True
@@ -3871,6 +3904,7 @@ def inline_shell_payloads(text: str) -> list[str]:
         elif name == "ssh":
             host_seen = False
             rest = []
+            before = len(payloads)
             while index < len(tokens) and tokens[index] not in SHELL_SEPARATORS:
                 piece = tokens[index]
                 index += 1
@@ -3894,7 +3928,32 @@ def inline_shell_payloads(text: str) -> list[str]:
                 rest.append(piece)
             if rest:
                 payloads.append(" ".join(rest))
+            if not remote:
+                del payloads[before:]
     return payloads
+
+
+def check_launched_scripts(text: str, config: dict, cwd: str) -> None:
+    """The scripts the line launches, also from inside the strings it passes to a shell.
+
+    Until 2026-12-20 only those of the line itself were read: `bash x.sh` asked and
+    `bash -c 'bash x.sh'` passed. Not those of `ssh host "…"`: the script is
+    on the other machine, and the file with the same name here may be another one.
+    A block stops at once, a confirmation waits for the other strings.
+    """
+    lines, pending = [(text, 0)], None
+    while lines:
+        line, depth = lines.pop(0)
+        try:
+            check_scripts(line, config, cwd)
+        except Decision as found:
+            if found.verdict == "deny":
+                raise
+            pending = pending or found
+        if depth < MAX_DEPTH:
+            lines += [(shell_text(p), depth + 1) for p in inline_shell_payloads(line, remote=False)]
+    if pending is not None:
+        raise pending
 
 
 def check_inline_shell(text: str, config: dict, cwd: str, depth: int, inherited: bool = False) -> None:
@@ -4040,7 +4099,7 @@ def check_shell_line(text: str, config: dict, cwd: str, depth: int, inherited: b
 
     # Invoked scripts: they are read and scanned with the same rules
     if depth == 0:
-        check_scripts(text, config, cwd)
+        check_launched_scripts(text, config, cwd)
 
     # Rule 5 for deletions. Here, after every block: a confirmation raised earlier
     # would answer for the whole command.
@@ -4705,11 +4764,11 @@ def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0) -> None:
     for payload in inline_shell_payloads(text):
         check_bash_guardrail(payload, cwd, depth + 1)
     # Every level, not only the first: a script can launch another one.
-    for path in invoked_scripts(text, cwd):
-        try:
-            content = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+    kinds: dict[Path, str] = {}
+    for path in invoked_scripts(text, cwd, kinds):
+        if (script := read_script(path, kinds.get(path, "direct"))) is None:
             continue
+        content = script[0]
         try:
             # Out of time: where the project is active, check_scripts says so.
             in_time(lambda: check_bash_guardrail(content, cwd, depth + 1), SCAN_SECONDS)

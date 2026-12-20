@@ -95,3 +95,8 @@ passed in silence, whatever it held (docs/cases/2026-12-19-claude-code-changes.m
 Only `deny_commands` is looked for in it. An approval by fingerprint exempts it like
 any other; over 2 MiB nothing is read and it asks every time. A compiled program
 launched directly (`./.venv/bin/python`) is not a script, and is not judged.
+
+A script is read also when the line launches it from a string passed to a shell
+(`bash -c 'bash deploy.sh'`, `eval …`), and whatever its encoding
+(docs/cases/2026-12-20-scripts-that-passed-unread.md). Not from `ssh host '…'`: that
+script is on the other machine, and the hook cannot read it.
