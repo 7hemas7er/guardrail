@@ -3786,10 +3786,14 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
 
     A script that is not read to the end, because it is too large or the time is over,
     asks for a confirmation (check_unscanned): after the others, which may block.
+    A confirmation waits for the scripts that follow on the line, too: until
+    2026-12-21 the first script that asked answered for the line, and the
+    deny_commands of a second one were never looked for.
     """
     kinds: dict[Path, str] = {}
     large: list[Path] = []
     unscanned: list[tuple[Path, str]] = []
+    pending: Decision | None = None
     for path in invoked_scripts(text, cwd, kinds, large):
         kind = kinds.get(path, "direct")
         if (script := read_script(path, kind)) is None:
@@ -3811,16 +3815,19 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
             # removal of .guardrail.json: a script does not turn guardrail off.
             if found.reason.startswith("command forbidden by the project configuration") or TURNS_GUARDRAIL_OFF in found.reason:
                 deny(f"the script {path.name} contains a forbidden command: {found.reason}")
-            if approval == "yes":
+            if approval == "yes" or pending is not None:
                 continue
-            ask(
+            pending = Decision(
+                "ask",
                 f"the script {path.name} contains a command that guardrail would block if launched "
                 f"directly — {found.reason} Read it, show it to the user, and let them decide."
-                f"{approval_note(approval, path)}"
+                f"{approval_note(approval, path)}",
             )
     limit = SCRIPT_MAX_BYTES // 1024
     unscanned += [(path, f"it is over the {limit} KiB the hook reads") for path in large]
     reasons = [check_unscanned(path, kinds.get(path, "direct"), why, config) for path, why in unscanned]
+    if pending is not None:
+        raise pending
     for reason in filter(None, reasons):
         ask(reason)
 
