@@ -1012,3 +1012,35 @@
 {"name": "script in a string 2026-12-20: ssh runs the script of the other machine", "tool_name": "Bash", "tool_input": {"command": "ssh host 'bash tests/fixtures/dangerous.sh'"}, "expect": "allow"}
 {"name": "script in a string 2026-12-20: quoted in a grep it is text", "tool_name": "Bash", "tool_input": {"command": "grep -n \"bash -c 'bash tests/fixtures/dangerous.sh'\" README.md"}, "expect": "allow"}
 {"name": "two scripts 2026-12-21: a block in a second script wins over the confirmation of the first", "tool_name": "Bash", "tool_input": {"command": "bash tests/fixtures/dangerous.sh; bash tests/fixtures/approved_but_denied.sh"}, "expect": "deny"}
+{"name": "unseen launch 2026-12-21: cd into the folder, then bash", "tool_name": "Bash", "tool_input": {"command": "cd tests/fixtures && bash dangerous.sh"}, "expect": "ask", "reason_contains": "the script dangerous.sh"}
+{"name": "unseen launch 2026-12-21: cd into the folder, then ./", "tool_name": "Bash", "tool_input": {"command": "cd tests/fixtures && ./dangerous.sh"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: cd in two steps, the second in a subshell", "tool_name": "Bash", "tool_input": {"command": "cd tests && (cd fixtures && ./dangerous.sh)"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: a cd inside parentheses that closed moved nothing", "tool_name": "Bash", "tool_input": {"command": "(cd tests/fixtures) && ./dangerous.sh"}, "expect": "allow"}
+{"name": "unseen launch 2026-12-21: behind timeout", "tool_name": "Bash", "tool_input": {"command": "timeout 60 bash tests/fixtures/dangerous.sh"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: behind an assignment", "tool_name": "Bash", "tool_input": {"command": "FOO=1 bash tests/fixtures/dangerous.sh"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: behind env", "tool_name": "Bash", "tool_input": {"command": "env FOO=1 bash tests/fixtures/dangerous.sh"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: behind nohup, in the background", "tool_name": "Bash", "tool_input": {"command": "nohup bash tests/fixtures/dangerous.sh > /dev/null 2>&1 &"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: the shell by its path", "tool_name": "Bash", "tool_input": {"command": "/bin/bash tests/fixtures/dangerous.sh"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: after then", "tool_name": "Bash", "tool_input": {"command": "if true; then bash tests/fixtures/dangerous.sh; fi"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: after !", "tool_name": "Bash", "tool_input": {"command": "! bash tests/fixtures/dangerous.sh"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: bash -o pipefail: pipefail is not the script", "tool_name": "Bash", "tool_input": {"command": "bash -o pipefail tests/fixtures/dangerous.sh"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: bash -euo pipefail", "tool_name": "Bash", "tool_input": {"command": "bash -euo pipefail tests/fixtures/dangerous.sh"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: a path without ./", "tool_name": "Bash", "tool_input": {"command": "tests/fixtures/dangerous.sh"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: a path without ./ in a loop", "tool_name": "Bash", "tool_input": {"command": "for i in 1 2; do tests/fixtures/dangerous.sh $i; done"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: the script on stdin", "tool_name": "Bash", "tool_input": {"command": "bash < tests/fixtures/dangerous.sh"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: the script on stdin with -s", "tool_name": "Bash", "tool_input": {"command": "bash -s arg < tests/fixtures/dangerous.sh"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: cat into a shell", "tool_name": "Bash", "tool_input": {"command": "cat tests/fixtures/dangerous.sh | bash"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: cd, then a script with deny_commands", "tool_name": "Bash", "tool_input": {"command": "cd tests/fixtures && bash approved_but_denied.sh"}, "expect": "deny"}
+{"name": "unseen launch 2026-12-21: cd, then a Python script that runs a forbidden command", "tool_name": "Bash", "tool_input": {"command": "cd tests/fixtures && python3 runs-deny.py"}, "expect": "deny"}
+{"name": "unseen launch 2026-12-21: cd, then an approved script", "tool_name": "Bash", "tool_input": {"command": "cd tests/fixtures && bash approved.sh"}, "expect": "allow"}
+{"name": "unseen launch 2026-12-21: a harmless script by a path without ./", "tool_name": "Bash", "tool_input": {"command": "tests/fixtures/harmless.sh"}, "expect": "allow"}
+{"name": "unseen launch 2026-12-21: cat of a script is not a launch", "tool_name": "Bash", "tool_input": {"command": "cd tests/fixtures && cat dangerous.sh"}, "expect": "allow"}
+{"name": "unseen launch 2026-12-21: cat into something that is not a shell", "tool_name": "Bash", "tool_input": {"command": "cat tests/fixtures/dangerous.sh | wc -l"}, "expect": "allow"}
+{"name": "unseen launch 2026-12-21: the syntax check after a cd runs nothing", "tool_name": "Bash", "tool_input": {"command": "cd tests/fixtures && bash -n dangerous.sh"}, "expect": "allow"}
+{"name": "unseen launch 2026-12-21: a path as an argument is not a launch", "tool_name": "Bash", "tool_input": {"command": "ls -la tests/fixtures/dangerous.sh && echo tests/fixtures/dangerous.sh"}, "expect": "allow"}
+{"name": "unseen launch 2026-12-21: python3 -c: the code is the string, the path its argument", "tool_name": "Bash", "tool_input": {"command": "python3 -c 'print(1)' tests/fixtures/dangerous.sh"}, "expect": "allow"}
+{"name": "unseen launch 2026-12-21: a cd the line does not spell out: the relative script is not guessed", "tool_name": "Bash", "tool_input": {"command": "cd \"$D\" && ./dangerous.sh"}, "expect": "allow"}
+{"name": "unseen launch 2026-12-21: replay: a path in the Python of a heredoc is not a command", "tool_name": "Bash", "tool_input": {"command": "python3 - <<'EOF'\nimport json\nprint(open('tests/fixtures/dangerous.sh').read())\nEOF"}, "expect": "allow"}
+{"name": "unseen launch 2026-12-21: replay: after a process substitution the words are still arguments", "tool_name": "Bash", "tool_input": {"command": "diff <(git show HEAD:tests/fixtures/dangerous.sh) tests/fixtures/dangerous.sh"}, "expect": "allow"}
+{"name": "unseen launch 2026-12-21: the body of a heredoc for bash is read", "tool_name": "Bash", "tool_input": {"command": "bash <<'EOF'\ncd tests/fixtures\n./dangerous.sh\nEOF"}, "expect": "ask"}
+{"name": "unseen launch 2026-12-21: after a substitution in an assignment the command goes on", "tool_name": "Bash", "tool_input": {"command": "X=$(date) tests/fixtures/dangerous.sh"}, "expect": "ask"}

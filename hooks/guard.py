@@ -3543,15 +3543,253 @@ def compiled_program(path: Path) -> bool:
         return is_compiled(handle.read(8192))
 
 
+# Where the machine's own programs are installed. A command run from there by its path
+# (`/usr/bin/gradle`) is the same tool that PATH finds by its name (`gradle`), and
+# a name alone is not read either: it is the system's, not the project's.
+SYSTEM_PROGRAMS = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib32/", "/lib64/", "/libx32/", "/snap/", "/nix/store/")
+OTHER_INTERPRETER = re.compile(r"(?P<name>python|node|php|perl|ruby)[\d.]*")
+# A word the line does not spell out: a variable, a substitution, a glob.
+NOT_LITERAL = re.compile(r"[$`*?\[\]{}]")
+# The commands for which the body of a heredoc is shell code run here.
+HEREDOC_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "source", "."})
+
+
+class ScriptOptions(NamedTuple):
+    no_script: str  # short options after which no script is run: code, module, syntax check
+    values: str  # short options that take a value, the next word if nothing is attached
+    script_value: str = ""  # short options whose value is the script (`php -f x.php`)
+    long_no_script: frozenset[str] = frozenset()
+    long_values: frozenset[str] = frozenset()
+
+
+INTERPRETER_OPTIONS = {
+    "python": ScriptOptions("cm", "WX", long_values=frozenset({"--check-hash-based-pycs"})),
+    "node": ScriptOptions(
+        "epc", "rC", long_no_script=frozenset({"--eval", "--print", "--check", "--test", "--run"}),
+        long_values=frozenset({"--require", "--import", "--loader", "--experimental-loader", "--input-type", "--conditions", "--title"}),
+    ),
+    "php": ScriptOptions("rRBEFlsSaivmhw", "cdzt", script_value="f"),
+    "perl": ScriptOptions("eEc", "IMm"),
+    "ruby": ScriptOptions("ec", "IrCE"),
+}
+
+
+def interpreter_operand(args: list[str], spec: ScriptOptions) -> str | None:
+    """`python3 [options] x.py`: the script; "-" when the code comes from stdin; None
+    when no script runs (`-c`, `-m`, `node -e`, `php -l`)."""
+    index = 0
+    while index < len(args):
+        word = args[index]
+        index += 1
+        if word == "--":
+            break
+        if word == "-" or not word.startswith("-"):
+            return word
+        if word.startswith("--"):
+            base, equals, _ = word.partition("=")
+            if base in spec.long_no_script:
+                return None
+            if base in spec.long_values and not equals:
+                index += 1
+            continue
+        for k, letter in enumerate(word[1:], 1):
+            if letter in spec.no_script:
+                return None
+            if letter in spec.script_value:
+                return word[k + 1:] or (args[index] if index < len(args) else None)
+            if letter in spec.values:
+                if k == len(word) - 1:
+                    index += 1
+                break
+    return args[index] if index < len(args) else "-"
+
+
+def shell_operand(args: list[str]) -> str | None:
+    """`bash [options] x.sh`: the script; "-" when the code comes from stdin (`bash`,
+    `bash -s`, `bash -`); None with `-c`, whose string check_inline_shell reads, and
+    with `-n`, which only checks the syntax (see syntax_only)."""
+    index, letters = 0, ""
+    while index < len(args):
+        word = args[index]
+        if word == "-":
+            return "-"
+        index += 1
+        if word == "--":
+            break
+        if word in SHELL_OPTIONS_WITH_ARGUMENT:
+            index += 1
+        elif word.startswith("--"):
+            continue
+        elif len(word) > 1 and word[0] in "-+":
+            letters += word[1:]
+            # `-euo pipefail`: the last letter of a cluster takes the next word.
+            if word[-1] in "oO":
+                index += 1
+        else:
+            index -= 1
+            break
+    if "c" in letters or ("n" in letters and "i" not in letters):
+        return None
+    return "-" if "s" in letters or index >= len(args) else args[index]
+
+
+def segment_words(segment: str) -> tuple[list[str], str | None]:
+    """The words of a simple command without its redirections, and the file that
+    `<` gives it as stdin. `segment` comes from real_segments: a `<` or `>` left in
+    it is a real one, the quoted ones are already `_`."""
+    # `2>/dev/null`: the descriptor is part of the redirection, not a word.
+    segment = re.sub(r"(^|\s)\d+(?=[<>])", r"\1", segment)
+    lexer = shlex.shlex(segment, punctuation_chars="<>", posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return [], None
+    words: list[str] = []
+    stdin = None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token and set(token) <= set("<>"):
+            if token == "<" and index + 1 < len(tokens):
+                stdin = tokens[index + 1]
+            index += 2
+            continue
+        words.append(token)
+        index += 1
+    return words, stdin
+
+
+def changed_directory(where: str | None, target: str) -> str | None:
+    """Where `cd target` leads from `where`; None if the line does not say."""
+    if target == "-" or NOT_LITERAL.search(target):
+        return None
+    target = os.path.expanduser(target)
+    if os.path.isabs(target):
+        return target
+    return None if where is None else os.path.join(where, target)
+
+
+def scripts_by_words(text: str, cwd: str) -> list[tuple[Path, str]]:
+    """The scripts the line runs, found word by word: (path, kind), see invoked_scripts.
+
+    The regexes of invoked_scripts want the interpreter or the `./` right after a
+    separator, and a relative path is read from where the hook starts. Common forms
+    went unread: after a `cd`, behind `timeout`, `nohup`, `env`, `FOO=1`, `then`,
+    `!`, with `/bin/bash`, `bash -o pipefail`, by a path without `./`, with the
+    script on stdin (`bash < x.sh`, `cat x.sh | bash`). Replayed on 79,744 commands
+    of two machines on 2026-12-21, reading them changes 278 outcomes: 248
+    confirmations and 30 blocks that did not happen. Here the command is
+    the one real_command finds behind keywords, assignments and launchers, a relative
+    path is read from where the line's `cd`s lead (not those inside parentheses that
+    have closed), and a path that is not literal is not read: the regexes still do,
+    as before, so this only adds scripts.
+
+    The body of a heredoc is read only when a shell receives it. For `python3 - <<EOF`
+    it is Python, and in the replay of 2026-12-21 the path of an `open("data/x.json")`
+    became a command, and the JSON a script; for `ssh host bash <<EOF` it is the other
+    machine's. What the shell expands in a body with an unquoted tag stays."""
+    text = rewrite_heredoc(text, lambda m, receiver: receiver[0] not in HEREDOC_SHELLS)
+    whole = real_segments(text, whole=True)
+    if whole is None:
+        return []
+    found: list[tuple[Path, str]] = []
+    where: str | None = cwd or os.getcwd()
+    # At each `(`: the folder to go back to, and the command it interrupts if it is a
+    # substitution (`$(`, `<(`, `>(`). After its `)` that command goes on: in
+    # `diff <(cat a) docs/a.md` the path is an argument of diff, not a command.
+    opened: list[tuple[str | None, str | None]] = []
+    current = ""  # the command being read, with its substitutions as `$_`
+    catted: list[str] = []  # what `cat` sends down the pipe that follows it
+    piped: list[str] = []  # what arrives on stdin from the pipe in front
+    pieces = re.split(r"(\|\||&&|;;|\|&|[;|&()\n])", whole[0])
+    for position, piece in enumerate(pieces):
+        if position % 2:
+            resumed = None
+            if piece == "(":
+                opened.append((where, current if current.endswith(("$", "<", ">")) else None))
+            elif piece == ")" and opened:
+                where, resumed = opened.pop()
+            current = "" if resumed is None else resumed + ("_" if resumed.endswith("$") else "$_")
+            piped, catted = (catted if piece == "|" else []), []
+            continue
+        current += piece
+        words, stdin = segment_words(current)
+        command = real_command(words)[0]
+        if not command:
+            continue
+        first, name = command[0], os.path.basename(command[0])
+        if first in ("cd", "pushd"):
+            operands = [w for w in command[1:] if w == "-" or not w.startswith("-")]
+            where = changed_directory(where, operands[0] if operands else "~")
+            continue
+        if first == "popd":
+            where = None
+            continue
+        if name == "cat":
+            catted = [w for w in command[1:] if not w.startswith("-")]
+            continue
+        if name in SHELL_INTERPRETERS:
+            operand, kind = shell_operand(command[1:]), "shell"
+        elif (interpreter := OTHER_INTERPRETER.fullmatch(name)):
+            operand, kind = interpreter_operand(command[1:], INTERPRETER_OPTIONS[interpreter.group("name")]), "other"
+        elif first in ("source", "."):
+            operand, kind = (command[1] if len(command) > 1 else None), "sourced"
+        elif "/" in first and not first.startswith(SYSTEM_PROGRAMS):
+            operand, kind = first, "direct"
+        else:
+            continue
+        if operand == "-":
+            names = ([stdin] if stdin else []) + piped
+        else:
+            names = [operand] if operand else []
+        for raw in names:
+            if NOT_LITERAL.search(raw):
+                continue
+            path = os.path.expanduser(raw)
+            if not os.path.isabs(path):
+                if where is None:
+                    continue
+                path = os.path.join(where, path)
+            script = Path(path)
+            if kind == "sourced":
+                found.append((script, "init" if env_manager_init(script) else "shell"))
+            else:
+                found.append((script, kind))
+    return found
+
+
 def invoked_scripts(
-    text: str, cwd: str, kinds: dict[Path, str] | None = None, large: list[Path] | None = None
+    text: str, cwd: str, kinds: dict[Path, str] | None = None, large: list[Path] | None = None, by_words: bool = True
 ) -> list[Path]:
     """The scripts the command runs. `kinds`, if given, is filled with how each one
     is run: "shell" (sh/bash/zsh…, `source`, `.`), "other" (python, node, php…),
     "direct" (`./x`: the shebang decides) or "init" (a version manager's init
     script, sourced from where it is installed). Those above SCRIPT_MAX_BYTES are not
-    in the list: they go to `large`, if given."""
+    in the list: they go to `large`, if given. The regexes find the forms written
+    most often, scripts_by_words the others: on a command line, not in the text of a
+    script (`by_words=False`), where reading word by word costs about half a second
+    every 128 KiB of the time the hook has, and where a relative path is relative to a
+    folder the hook does not know."""
     found: list[Path] = []
+
+    def add(path: Path, kind: str) -> None:
+        try:
+            if not path.is_file():
+                return
+            where = found
+            if path.stat().st_size > SCRIPT_MAX_BYTES:
+                if large is None or (kind == "direct" and compiled_program(path)):
+                    return
+                where = large
+            if path not in where:
+                where.append(path)
+                if kinds is not None:
+                    kinds[path] = kind
+        except OSError:
+            return
+
     for regex in (SCRIPT_BY_INTERPRETER, SCRIPT_DIRECT, SCRIPT_SOURCED):
         for match in regex.finditer(text):
             if regex is SCRIPT_BY_INTERPRETER and syntax_only(match):
@@ -3568,20 +3806,9 @@ def invoked_scripts(
                 path = Path(cwd or os.getcwd()) / path
             if regex is SCRIPT_SOURCED and env_manager_init(path):
                 kind = "init"
-            try:
-                if not path.is_file():
-                    continue
-                where = found
-                if path.stat().st_size > SCRIPT_MAX_BYTES:
-                    if large is None or (kind == "direct" and compiled_program(path)):
-                        continue
-                    where = large
-                if path not in where:
-                    where.append(path)
-                    if kinds is not None:
-                        kinds[path] = kind
-            except OSError:
-                continue
+            add(path, kind)
+    for path, kind in scripts_by_words(text, cwd) if by_words else ():
+        add(path, kind)
     return found
 
 
@@ -4760,7 +4987,7 @@ def _check_write_guardrail(path: Path) -> None:
                 )
 
 
-def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0) -> None:
+def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0, in_script: bool = False) -> None:
     """From the shell, the same writes as `check_write_guardrail`, and the removal of
     .guardrail.json; also inside `bash -c "…"` and in the launched scripts."""
     text = backticks_to_substitutions(strip_inert_heredocs(strip_data_heredocs(re.sub(r"\\\n", " ", cmd))))
@@ -4769,16 +4996,16 @@ def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0) -> None:
     if depth >= MAX_DEPTH:
         return
     for payload in inline_shell_payloads(text):
-        check_bash_guardrail(payload, cwd, depth + 1)
+        check_bash_guardrail(payload, cwd, depth + 1, in_script)
     # Every level, not only the first: a script can launch another one.
     kinds: dict[Path, str] = {}
-    for path in invoked_scripts(text, cwd, kinds):
+    for path in invoked_scripts(text, cwd, kinds, by_words=not in_script):
         if (script := read_script(path, kinds.get(path, "direct"))) is None:
             continue
         content = script[0]
         try:
             # Out of time: where the project is active, check_scripts says so.
-            in_time(lambda: check_bash_guardrail(content, cwd, depth + 1), SCAN_SECONDS)
+            in_time(lambda: check_bash_guardrail(content, cwd, depth + 1, in_script=True), SCAN_SECONDS)
         except Decision as found:
             if found.verdict == "deny":
                 deny(f"the script {path.name} contains a forbidden command: {found.reason}")

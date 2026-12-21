@@ -148,6 +148,32 @@ def unscanned_scripts(home: Path, free: Path) -> int:
     return failures
 
 
+def launches_the_regexes_missed(home: Path, free: Path) -> int:
+    """A script launched by an absolute path, from a folder the line moves to, or from
+    another folder: forms that only scripts_by_words reads (2026-12-21)."""
+    failures = 0
+    project = home / "launches"
+    (project / "scripts").mkdir(parents=True)
+    (project / ".git").mkdir()
+    (project / ".guardrail.json").write_text(json.dumps({"deny_commands": [r"forbidden-tool\b"]}), encoding="utf-8")
+    dangerous = project / "scripts" / "deploy.sh"
+    dangerous.write_text((ROOT / "tests" / "fixtures" / "dangerous.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    dangerous.chmod(0o755)
+    (project / "scripts" / "forbidden.sh").write_text("#!/bin/sh\nforbidden-tool --now\n", encoding="utf-8")
+
+    def run(command: str, cwd: Path = project) -> str:
+        return outcome(home, cwd, tool={"tool_name": "Bash", "tool_input": {"command": command}})
+
+    failures += check("absolute path of a script: asks", run(f"{dangerous} --now"), "ask")
+    failures += check("absolute path behind nohup: asks", run(f"nohup {dangerous} > /dev/null 2>&1 &"), "ask")
+    failures += check("cd to an absolute folder, then the script: asks", run(f"cd {project / 'scripts'} && ./deploy.sh"), "ask")
+    failures += check("cd with ~, then bash: asks", run("cd ~/launches/scripts && bash deploy.sh"), "ask")
+    failures += check("cd, then a script with deny_commands: denied", run("cd scripts; bash forbidden.sh"), "deny")
+    failures += check("from a project that is off, a script of one that is on: off", run(f"bash {dangerous}", cwd=free), "allow")
+    failures += check("a cd the line does not spell out: the relative script is not guessed", run('cd "$DIR" && ./deploy.sh'), "allow")
+    return failures
+
+
 def git(*args: str, cwd: Path) -> None:
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main", *args],
@@ -318,6 +344,7 @@ def main() -> int:
 
         failures += worktrees(home)
         failures += unscanned_scripts(home, free)
+        failures += launches_the_regexes_missed(home, free)
 
         (base / "mask.tsv").write_text("warehouse\tsite1\n", encoding="utf-8")
         od = {"tool_name": "Bash", "tool_input": {"command": "od -c note.txt"}}
