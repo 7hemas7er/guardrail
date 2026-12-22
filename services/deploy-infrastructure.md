@@ -64,7 +64,7 @@ local Docker.
 | `chmod 777`, `mkfs`, `dd of=/dev/…`, `wsl --unregister` | BLOCK |
 | `docker run -v ~:/…`, `-v /:/…`, `--mount source=/home/…`: the home directory or the root inside a container | CONFIRM |
 | `sudo <anything>` (except `sudo rm`, which is a block) | CONFIRM |
-| An invoked script (`bash x.sh`, `./x.sh`, `source x.sh`, `python x.py`) that contains a command the hook would block | CONFIRM |
+| An invoked script (`bash x.sh`, `./x.sh`, `cd dir && x.sh`, `source x.sh`, `python x.py`) that contains a command the hook would block | CONFIRM |
 | An invoked script the hook does not read to the end: over 256 KiB, or too slow to scan in the 10 seconds it has | CONFIRM; BLOCK if a command in `deny_commands` is found in it |
 | MCP call towards Azure and the like with `delete`/`purge`/`deallocate`… | CONFIRM; BLOCK if the server or the parameters are production |
 | MCP call with `deploy`/`update`/`scale`/`restart` on production | BLOCK |
@@ -100,3 +100,13 @@ A script is read also when the line launches it from a string passed to a shell
 (`bash -c 'bash deploy.sh'`, `eval …`), and whatever its encoding
 (docs/cases/2026-12-20-scripts-that-passed-unread.md). Not from `ssh host '…'`: that
 script is on the other machine, and the hook cannot read it.
+
+A script is recognized however the line launches it: after a `cd`, whose folder the
+relative path is read from, behind `timeout`, `nohup`, `env`, `FOO=1`, `then` or `!`,
+with `/bin/bash` or `bash -o pipefail`, by a path without `./` or an absolute one, and
+on stdin (`bash < deploy.sh`, `cat deploy.sh | bash`). Until 2026-12-21 only the
+interpreter or `./` right at the start of a command was, and a relative path was read
+from where the session stood (docs/cases/2026-12-21-script-launches-not-recognized.md).
+A path or a folder the line does not spell out (`./$S`, `cd "$DIR"`) is not guessed,
+and a program under `/usr`, `/bin` and the like is the machine's, like the commands
+PATH finds by name: none of them is read.
