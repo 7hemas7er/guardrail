@@ -991,7 +991,7 @@
 {"name": "Monitor 2026-12-19: removing .guardrail.json", "tool_name": "Monitor", "tool_input": {"command": "rm .guardrail.json", "description": "x"}, "expect": "deny"}
 {"name": "Monitor 2026-12-19: write on production from the SQL command line", "tool_name": "Monitor", "tool_input": {"command": "psql postgresql://u:p@db-production.example.com:5432/appdb -c \"DELETE FROM users WHERE id = 5\"", "description": "x"}, "expect": "deny"}
 {"name": "Monitor 2026-12-19: the project's deny_commands apply", "tool_name": "Monitor", "tool_input": {"command": "scripts/deploy/promote-to-production.sh | tail -f", "description": "x"}, "expect": "deny", "reason_contains": "forbidden by the project configuration"}
-{"name": "Monitor 2026-12-19: a confirmation stays a confirmation", "tool_name": "Monitor", "tool_input": {"command": "sudo journalctl -f -u nginx", "description": "x"}, "expect": "ask"}
+{"name": "Monitor 2026-12-19: a confirmation stays a confirmation", "tool_name": "Monitor", "tool_input": {"command": "sudo tcpdump -i eth0", "description": "x"}, "expect": "ask"}
 {"name": "Monitor 2026-12-19: following a log passes", "tool_name": "Monitor", "tool_input": {"command": "tail -F storage/logs/app.log | grep --line-buffered -E 'ERROR|rm -rf'", "description": "x"}, "expect": "allow"}
 {"name": "Monitor 2026-12-19: polling a pull request passes", "tool_name": "Monitor", "tool_input": {"command": "prev=''; while true; do s=$(gh pr checks 12 --json name,state); [ \"$s\" != \"$prev\" ] && echo \"$s\"; prev=$s; sleep 30; done", "description": "x", "timeout_ms": 600000}, "expect": "allow"}
 {"name": "Monitor 2026-12-19: a WebSocket watch has no command to judge", "tool_name": "Monitor", "tool_input": {"ws": {"url": "wss://events.example.com/feed"}, "description": "x"}, "expect": "allow"}
@@ -1161,7 +1161,7 @@
 {"name": "hidden command, review 2026-12-22: trap with sudo on the second line", "tool_name": "Bash", "tool_input": {"command": "echo a\ntrap 'sudo umount /mnt/x' EXIT"}, "expect": "ask"}
 {"name": "hidden command, second review 2026-12-22: a parenthesis in backticks inside a case branch", "tool_name": "Bash", "tool_input": {"command": "case x in a) rm -rf \"$X\"; echo `echo )` ;; esac"}, "expect": "deny"}
 {"name": "hidden command, second review 2026-12-22: the same with find on the home", "tool_name": "Bash", "tool_input": {"command": "case x in a) find ~ -delete; echo `echo )` ;; esac"}, "expect": "deny"}
-{"name": "hidden command, second review 2026-12-22: sudo in the second branch", "tool_name": "Bash", "tool_input": {"command": "case x in\n a) echo ;;\n b) sudo ls ;;\nesac"}, "expect": "ask"}
+{"name": "hidden command, second review 2026-12-22: sudo in the second branch", "tool_name": "Bash", "tool_input": {"command": "case x in\n a) echo ;;\n b) sudo reboot ;;\nesac"}, "expect": "ask"}
 {"name": "hidden command, second review 2026-12-22: sudo in a one-line function name { … }", "tool_name": "Bash", "tool_input": {"command": "function h { sudo systemctl restart nginx; }; h"}, "expect": "ask"}
 {"name": "hidden command, second review 2026-12-22: a word split by a continuation", "tool_name": "Bash", "tool_input": {"command": "r\\\nm -rf \"$X\""}, "expect": "deny"}
 {"name": "hidden command, second review 2026-12-22: a program split by a continuation", "tool_name": "Bash", "tool_input": {"command": "su\\\ndo reboot"}, "expect": "ask"}
@@ -1174,3 +1174,59 @@
 {"name": "hidden command, second review 2026-12-22: trap on a subfolder of it", "tool_name": "Bash", "tool_input": {"command": "t=$(mktemp -d); trap 'rm -rf \"$t/a\"' EXIT"}, "expect": "allow"}
 {"name": "hidden command, second review 2026-12-22: trap with a cleanup and a sudo", "tool_name": "Bash", "tool_input": {"command": "trap 'rm -rf \"$t\"; sudo umount /mnt/x' EXIT"}, "expect": "ask"}
 {"name": "hidden command, second review 2026-12-22: trap on the home", "tool_name": "Bash", "tool_input": {"command": "trap 'rm -rf ~' EXIT"}, "expect": "deny"}
+{"name": "sudo that only shows 2026-12-22: journalctl", "tool_name": "Bash", "tool_input": {"command": "sudo journalctl -u nginx --since today | tail -20"}, "expect": "allow"}
+{"name": "sudo that only shows 2026-12-22: on another machine", "tool_name": "Bash", "tool_input": {"command": "ssh host 'sudo -n systemctl status nginx; sudo docker ps'"}, "expect": "allow"}
+{"name": "sudo that only shows 2026-12-22: nft list", "tool_name": "Bash", "tool_input": {"command": "sudo nft list ruleset"}, "expect": "allow"}
+{"name": "sudo that only shows 2026-12-22: behind a launcher, then a shell", "tool_name": "Bash", "tool_input": {"command": "timeout 20 bash -c 'sudo ss -tlnp'"}, "expect": "allow"}
+{"name": "sudo that only shows 2026-12-22: next to one that changes something", "tool_name": "Bash", "tool_input": {"command": "sudo systemctl status nginx; sudo systemctl restart nginx"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: journalctl that deletes", "tool_name": "Bash", "tool_input": {"command": "sudo journalctl --vacuum-size=100M"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: systemctl start", "tool_name": "Bash", "tool_input": {"command": "sudo systemctl start nginx"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: docker exec is not docker ps", "tool_name": "Bash", "tool_input": {"command": "sudo docker exec db ls"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: a file only root may read", "tool_name": "Bash", "tool_input": {"command": "sudo cat /var/log/auth.log"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: one more hidden in the code of a heredoc", "tool_name": "Bash", "tool_input": {"command": "sudo ls /root; python3 - <<'EOF'\nimport os\nos.system('sudo systemctl start x')\nEOF"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: one more in a variable", "tool_name": "Bash", "tool_input": {"command": "C=\"sudo systemctl start x\"; sudo ls; $C"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: with a substitution", "tool_name": "Bash", "tool_input": {"command": "sudo ls $(cat dir)"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: a deletion stays a block", "tool_name": "Bash", "tool_input": {"command": "sudo ls /x && sudo rm -rf /x"}, "expect": "deny"}
+{"name": "sudo that only shows 2026-12-22: find -exec", "tool_name": "Bash", "tool_input": {"command": "sudo ls; find . -name x -exec sudo touch {} \\;"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: next to one split by a continuation", "tool_name": "Bash", "tool_input": {"command": "sudo ls; su\\\ndo systemctl start x"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: next to one between quotes", "tool_name": "Bash", "tool_input": {"command": "sudo ls; \"su\"'do' systemctl start x"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: next to one with numeric escapes", "tool_name": "Bash", "tool_input": {"command": "sudo ls; $'\\x73udo' systemctl start x"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: ss -K closes connections", "tool_name": "Bash", "tool_input": {"command": "sudo ss -K dst 10.0.0.1"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: written into a script that a shell reads", "tool_name": "Bash", "tool_input": {"command": "sudo ls; bash <<'EOF'\nsudo systemctl start x\nEOF"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: with tee", "tool_name": "Bash", "tool_input": {"command": "sudo ls | sudo tee /etc/x"}, "expect": "ask"}
+{"name": "sudo that only shows 2026-12-22: on another docker host", "tool_name": "Bash", "tool_input": {"command": "sudo docker -H tcp://x ps"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: nft reads a file", "tool_name": "Bash", "tool_input": {"command": "sudo nft --file=rules.nft list ruleset"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: nft reads a file, short option", "tool_name": "Bash", "tool_input": {"command": "sudo nft -frules.nft list ruleset"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: nft reads a file, option at the end", "tool_name": "Bash", "tool_input": {"command": "sudo nft list ruleset -f rules.nft"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: a second nft command", "tool_name": "Bash", "tool_input": {"command": "sudo nft list ruleset \\; add rule inet filter input tcp dport 22 accept"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: a second nft command in the same word", "tool_name": "Bash", "tool_input": {"command": "sudo nft list 'ruleset; flush ruleset'"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: the value of a docker option", "tool_name": "Bash", "tool_input": {"command": "sudo docker --log-level info run -v /etc:/x alpine touch /x/f"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: the value of a docker option, short", "tool_name": "Bash", "tool_input": {"command": "sudo docker -l info compose up -d"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: the value of a systemctl option", "tool_name": "Bash", "tool_input": {"command": "sudo systemctl --output cat restart nginx"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: the value of a systemctl option, short", "tool_name": "Bash", "tool_input": {"command": "sudo systemctl -o cat start nginx"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: journalctl writes its cursor", "tool_name": "Bash", "tool_input": {"command": "sudo journalctl --cursor-file=/etc/hosts -n1"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: journalctl, an option cut short", "tool_name": "Bash", "tool_input": {"command": "sudo journalctl --vac=1G"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: journalctl changes its catalog", "tool_name": "Bash", "tool_input": {"command": "sudo journalctl --update-catalog"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: journalctl makes keys", "tool_name": "Bash", "tool_input": {"command": "sudo journalctl --setup-keys --force"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: journalctl, options in braces", "tool_name": "Bash", "tool_input": {"command": "sudo journalctl {--rotate,-n1}"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: ss writes a file", "tool_name": "Bash", "tool_input": {"command": "sudo ss -D /etc/hosts"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: ss writes a file, among other options", "tool_name": "Bash", "tool_input": {"command": "sudo ss -tlnD /etc/hosts"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: ss writes a file, long option", "tool_name": "Bash", "tool_input": {"command": "sudo ss --diag=/etc/hosts"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: lsof writes a file", "tool_name": "Bash", "tool_input": {"command": "sudo lsof -nDb/etc/x"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: a program of the project with that name", "tool_name": "Bash", "tool_input": {"command": "sudo ./df"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: a program in /tmp with that name", "tool_name": "Bash", "tool_input": {"command": "sudo /tmp/free"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: sudo -e edits", "tool_name": "Bash", "tool_input": {"command": "sudo -e /etc/df"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: words from xargs", "tool_name": "Bash", "tool_input": {"command": "cat list | xargs sudo journalctl"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: an assignment after sudo", "tool_name": "Bash", "tool_input": {"command": "sudo LD_PRELOAD=/tmp/x.so ls"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: the options people use", "tool_name": "Bash", "tool_input": {"command": "sudo journalctl -fu nginx -n50 --no-pager --since '10 min ago' -o cat"}, "expect": "allow"}
+{"name": "sudo that only shows, review 2026-12-22: systemctl without a pager", "tool_name": "Bash", "tool_input": {"command": "sudo systemctl --no-pager -l status nginx"}, "expect": "allow"}
+{"name": "sudo that only shows, review 2026-12-22: ss, the options people use", "tool_name": "Bash", "tool_input": {"command": "sudo ss -tlnp | grep 443; sudo -n lsof -nP -iUDP:53 -iTCP -sTCP:LISTEN"}, "expect": "allow"}
+{"name": "sudo that only shows, review 2026-12-22: nft with handles", "tool_name": "Bash", "tool_input": {"command": "sudo nft -a list chain inet filter input"}, "expect": "allow"}
+{"name": "sudo that only shows, review 2026-12-22: as another user", "tool_name": "Bash", "tool_input": {"command": "sudo -u postgres ls /var/lib/postgresql"}, "expect": "allow"}
+{"name": "sudo that only shows, review 2026-12-22: a program by its full path", "tool_name": "Bash", "tool_input": {"command": "sudo /usr/bin/docker logs --tail 50 app"}, "expect": "allow"}
+{"name": "sudo that only shows, review 2026-12-22: docker ps with a format", "tool_name": "Bash", "tool_input": {"command": "sudo docker ps --format '{{.Names}}, {{.Status}}'"}, "expect": "allow"}
+{"name": "sudo that only shows, review 2026-12-22: in a condition", "tool_name": "Bash", "tool_input": {"command": "if sudo -n true; then echo ok; fi"}, "expect": "allow"}
+{"name": "sudo that only shows, review 2026-12-22: the answer printed next to it", "tool_name": "Bash", "tool_input": {"command": "sudo -n true 2>&1 && echo sudo-ok || echo 'sudo: asks for a password'"}, "expect": "allow"}
+{"name": "sudo that only shows, review 2026-12-22: a sudo between quotes next to it", "tool_name": "Bash", "tool_input": {"command": "sudo -n true && \"sudo\" systemctl start x"}, "expect": "ask"}
+{"name": "sudo that only shows, review 2026-12-22: lsof on a folder", "tool_name": "Bash", "tool_input": {"command": "sudo lsof +D /var/log"}, "expect": "allow"}
+{"name": "sudo that only shows, review 2026-12-22: lsof writes a file, behind another option", "tool_name": "Bash", "tool_input": {"command": "sudo lsof -oDb/etc/x"}, "expect": "ask"}

@@ -80,7 +80,7 @@ does not resolve variables.
 | `rm -r` on a literal path outside the project, also relative after a `cd` and inside `ssh host '…'`; a worktree of the same repository and the temporary folders count as inside | CONFIRM |
 | `find … -delete`, `find … -exec rm` | CONFIRM; allowed when every root is a temporary path, without `-L`/`-H`/`-follow`/`-fprint`/`-fls` and with `-exec` only as `rm … {}`; BLOCK if the find root is one of the targets above |
 | `sudo rm`, `doas rm` | BLOCK |
-| `sudo <anything else>`, `doas …` | CONFIRM |
+| `sudo <anything else>`, `doas …` | CONFIRM; allowed when it only shows the state of the machine: `sudo journalctl`, `ss`, `lsof`, `ls`, `du`, `sudo systemctl status`, `sudo docker ps/logs`, `sudo nft list`. Not `sudo cat`: it reads what only root may |
 | Recursive `chmod`/`chown` on the home directory or on the root | BLOCK |
 | `mkfs`, `dd of=/dev/`, `chmod 777`, `curl \| sh`, `base64 -d \| sh` (not `printf … \| bash script.sh`: there stdin is the script's data) | BLOCK |
 | `git clean -x` | BLOCK |

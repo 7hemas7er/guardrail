@@ -156,6 +156,7 @@ Put `.guardrail.json` in the repo root. Full example in
 | `ask_commands` | regexes on the Bash command: confirmation. Same as above for the pattern of a `grep` |
 | `allow_commands` | regexes that exempt a command from all rules (use sparingly, justify in the commit) |
 | `allow_scripts` | scripts already read and approved: `{"path": regex, "sha256": fingerprint}`. They exempt **only** the content scan, and only while the content stays the same |
+| `remember_approvals` | `false` to be asked every time. By default a yes to a file written outside the project also covers the other files of the same folder, in the same session, for two hours. Nothing else is remembered |
 
 `allow_extensions`, the approved skills and plugins, is read only from
 `~/.guardrail.json`, never from a project.

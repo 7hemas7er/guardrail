@@ -350,6 +350,12 @@ def _read_payload() -> dict:
 def cmd_output() -> int:
     payload = _read_payload()
     try:
+        import approvals
+
+        approvals.ran(payload)  # here, and not in a hook of its own: one process less per call
+    except Exception as exc:  # noqa: BLE001 — a yes not noted is asked again; the masking goes on
+        print(f"[guardrail] approval not noted: {type(exc).__name__}", file=sys.stderr)
+    try:
         pairs = load_pairs()
     except InvalidMap:
         return 0  # guard.py has already denied the tool before it started
