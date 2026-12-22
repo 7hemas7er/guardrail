@@ -79,8 +79,8 @@ does not resolve variables.
 | `rm` on `$TMPDIR` alone, `$TMPDIR/*`, `$TMPDIR/.[!.]*`, `$TMPDIR/<name>` where `/<name>` exists on the machine, `$T/<x>` with T from mktemp, or after a `source`/`eval` that runs between the assignment and the rm | BLOCK |
 | `rm -r` on a literal path outside the project, also relative after a `cd` and inside `ssh host '…'`; a worktree of the same repository and the temporary folders count as inside | CONFIRM |
 | `find … -delete`, `find … -exec rm` | CONFIRM; allowed when every root is a temporary path, without `-L`/`-H`/`-follow`/`-fprint`/`-fls` and with `-exec` only as `rm … {}`; BLOCK if the find root is one of the targets above |
-| `sudo rm` | BLOCK |
-| `sudo <anything else>` | CONFIRM |
+| `sudo rm`, `doas rm` | BLOCK |
+| `sudo <anything else>`, `doas …` | CONFIRM |
 | Recursive `chmod`/`chown` on the home directory or on the root | BLOCK |
 | `mkfs`, `dd of=/dev/`, `chmod 777`, `curl \| sh`, `base64 -d \| sh` (not `printf … \| bash script.sh`: there stdin is the script's data) | BLOCK |
 | `git clean -x` | BLOCK |
@@ -100,7 +100,7 @@ does not resolve variables.
 | Installing a skill or a plugin from a remote source (`npx skills add <URL>`, `claude plugin marketplace add <repo>`, `git clone` into `.claude/skills`), or updating one; in every folder, also where guardrail is off | BLOCK |
 | Installing one from a local folder, or a plugin kept inside a marketplace on disk | allowed only if the folder's fingerprint is in `allow_extensions` of `~/.guardrail.json` (see `/guardrail:scan`), otherwise BLOCK |
 | A command launched with the Monitor tool (with the project's `deny_commands` and `ask_commands` too) | as the same command from Bash |
-| Code passed to a shell as a string (`bash -c "…"`, `sh -c '…'`, `eval …`, `ssh host "…"`): analyzed with the same rules, same outcome | as the command it contains |
+| Code passed to a shell as a string (`bash -c "…"`, `bash -euo pipefail -c '…'`, `eval …`, `ssh host "…"`, `bash <<< '…'`, `find … -exec sh -c '…'`, and `trap '…'` when it does more than remove a file): analyzed with the same rules, same outcome | as the command it contains |
 
 On that last row: the first token of a string passed to a shell is in command
 position, so `bash -c "rm -rf $HOME"` counts exactly as `rm -rf "$HOME"`,
@@ -259,3 +259,11 @@ If the code is passed with `-c`/`-e` and reads stdin while launching processes
 command and stays analyzed in full. Ruby, Perl and PHP are always analyzed.
 A script written to a file and then launched is scanned at launch time (see
 deploy-infrastructure.md).
+
+A command is recognized wherever the shell would run it, not only at the start of a
+line: after `if`, `!`, `then` or a `case` pattern, behind `nice`, `env -i`, `flock`,
+`FOO="a b"` or a redirection, inside `$(…)`, in a function, and also written `/bin/rm`,
+`\rm` or `'rm'`. The hook reads the line twice, as it is written and with every command
+written plainly, and the second reading can only add a confirmation or a block. When a
+line asks for one thing and must be blocked for another, the block wins
+(docs/cases/2026-12-22-commands-the-rules-did-not-see.md, with what is still not seen).

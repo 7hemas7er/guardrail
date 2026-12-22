@@ -387,6 +387,30 @@ class Decision(Exception):
         self.reason = reason
 
 
+class Verdicts:
+    """Several checks on one command. A block is raised at once; the first confirmation
+    waits for the others, one of which may block: until 2026-12-22 `rm "$F"; git push
+    --force` asked about the rm, and the yes to that question let the push through."""
+
+    def __init__(self) -> None:
+        self.question: Decision | None = None
+
+    def run(self, check: Callable, *args) -> None:
+        try:
+            check(*args)
+        except Decision as found:
+            if found.verdict == "deny":
+                raise
+            self.question = self.question or found
+
+    def ask(self, reason: str) -> None:
+        self.question = self.question or Decision("ask", reason)
+
+    def settle(self) -> None:
+        if self.question is not None:
+            raise self.question
+
+
 def deny(reason: str) -> None:
     raise Decision("deny", reason)
 
@@ -436,7 +460,7 @@ DANGEROUS_RM_TARGET = re.compile(
     re.X,
 )
 FIND_DELETE = re.compile(
-    r"(?:^|[;&|(]\s*)(?:sudo\s+|" + TIMEOUT_PREFIX + r")?find\s+(?P<root>[^-\s;&|][^\s;&|]*)?[^;&|]*?(?:-delete\b|-exec\s+(?:sudo\s+)?rm\b)"
+    r"(?:^|[;&|({]\s*)(?:(?:do|then|else)\s+)?(?:sudo\s+|" + TIMEOUT_PREFIX + r")?find\s+(?P<root>[^-\s;&|][^\s;&|]*)?[^;&|]*?(?:-delete\b|-exec\s+(?:sudo\s+)?rm\b)"
 )
 
 
@@ -778,6 +802,7 @@ def check_rm(cmd: str, checked: list[tuple[int, int]] | None = None, inherited: 
     """`checked`: spans already judged as commands of their own (see checked_payload_spans).
     `inherited`: the line around `cmd` tainted TMPDIR (see check_inline_shell)."""
     names = TempNames(cmd, inherited)
+    verdicts = Verdicts()
     # The string was judged alone, without the line around it: if the line sets
     # TMPDIR (`export TMPDIR=/; bash -c 'rm -rf $TMPDIR/home'`) or runs a source or
     # an eval, the shell that receives the string inherits what the string does not
@@ -812,7 +837,7 @@ def check_rm(cmd: str, checked: list[tuple[int, int]] | None = None, inherited: 
                 "(guardrail: filesystem-shell-secrets.md)"
             )
         if variable_only:
-            ask(
+            verdicts.ask(
                 f"rm on a variable ({variable_only!r}): the target depends on the value at execution "
                 "time, and an empty variable or one with spaces deletes something else. Print the path, "
                 "show it, and use the literal one. Confirm?"
@@ -827,10 +852,11 @@ def check_rm(cmd: str, checked: list[tuple[int, int]] | None = None, inherited: 
             continue
         if root != "." and DANGEROUS_RM_TARGET.match(root):
             deny(f"find … -delete / -exec rm starting from {root!r}: recursive deletion on an unsafe target.")
-        ask(
+        verdicts.ask(
             f"find … -delete / -exec rm starting from {root!r}: deletes everything the predicate selects. "
             "First the same find without -delete, shown to the user. Confirm?"
         )
+    verdicts.settle()
 
 
 CHANGE_DIRECTORY = re.compile(
@@ -900,8 +926,10 @@ def check_rm_outside_project(cmd: str, cwd: str, depth: int = 0) -> None:
     answered before the rules that block the rest of the line had been read.
     """
     for payload in inline_shell_payloads(cmd) if depth < MAX_DEPTH else []:
+        inner = shell_text(payload)
         try:
-            check_rm_outside_project(shell_text(payload), cwd, depth + 1)
+            for reading in dict.fromkeys((inner, unwrapped(inner))):
+                check_rm_outside_project(reading, cwd, depth + 1)
         except Decision as found:
             raise Decision(
                 found.verdict,
@@ -1063,6 +1091,7 @@ LAUNCHERS: dict[str, Launcher] = {
     ),
     "exec": Launcher(frozenset({"-a"}), flags="cl"),
     "nohup": Launcher(),
+    "coproc": Launcher(),
     "setsid": Launcher(flags="wcf", long_flags=frozenset({"--wait", "--ctty", "--fork"})),
     "time": Launcher(frozenset({"-f", "-o", "--format", "--output"}), flags="pva", long_flags=frozenset({"--portability", "--verbose", "--append"})),
     "nice": Launcher(frozenset({"-n", "--adjustment"}), flags="0123456789"),
@@ -1098,7 +1127,7 @@ def after_timeout(tokens: list[str], index: int) -> int:
     """The index of the command that `timeout` launches: after its options and the duration."""
     while index < len(tokens) and tokens[index].startswith("-"):
         index += 2 if tokens[index] in TIMEOUT_VALUE_FLAGS else 1
-    if index < len(tokens) and DURATION.fullmatch(tokens[index]):
+    if index < len(tokens) and (DURATION.fullmatch(tokens[index]) or tokens[index].startswith("$")):
         index += 1
     return index
 
@@ -1225,6 +1254,590 @@ def real_command(tokens: list[str]) -> tuple[list[str], bool]:
 def without_prefixes(tokens: list[str]) -> list[str]:
     """The real command with its arguments: see `real_command`."""
     return real_command(tokens)[0]
+
+
+class ShellWord(NamedTuple):
+    start: int
+    end: int
+    value: str  # without its quotes; what the shell expands (`$X`, `$(…)`) stays as written
+
+
+class ShellCommand(NamedTuple):
+    start: int  # of its first word or redirection
+    end: int
+    words: tuple[ShellWord, ...]
+    after_paren: bool  # a `)` stands before it: `case x in a) rm …`
+    here: str | None  # the here-string it receives, `<<< '…'`
+
+    @property
+    def values(self) -> list[str]:
+        return [word.value for word in self.words]
+
+
+class _Unclosed(Exception):
+    """The text ends inside a quote or a substitution, or nests too many of them."""
+
+
+_BARE_RUN = re.compile(r"[^\s;&|()<>'\"\\$`#]+")
+_DOUBLE_RUN = re.compile(r"[^\"\\$]+")
+_REDIRECT_OPERATOR = re.compile(r"&>>?|<<<|<<-?|<>|<&|>>|>&|>\||<|>")
+_SEPARATOR = re.compile(r"&&|\|\||\|&|;;&?|;&|[;&|\n]")
+MAX_NESTING = 40
+# The commands that run what they read on stdin as shell code.
+READS_SHELL = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "source", ".", "eval"})
+# Those that hand it to a command named among their words: `docker exec -i c bash`.
+HANDS_STDIN_ON = frozenset({"ssh", "docker", "podman", "kubectl", "su", "runuser", "wsl", "wsl.exe"})
+
+
+def runs_its_stdin(values: list[str]) -> bool:
+    """Does the command run as shell code what it reads: `bash`, `ssh host`, `ssh host bash -s`?"""
+    command = without_prefixes(values)
+    if not command:
+        return False
+    name = os.path.basename(command[0])
+    if name in READS_SHELL:
+        return True
+    if name not in HANDS_STDIN_ON:
+        return False
+    if name == "ssh" and not ssh_command(command[1:]):
+        return True
+    return any(os.path.basename(v.split()[0]) in SHELL_INTERPRETERS for v in command[1:] if v.strip())
+
+
+def ssh_command(args: list[str]) -> list[str]:
+    """What `ssh [options] host …` runs on the other machine; empty for a login shell."""
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        index += 2 if args[index] in SSH_VALUE_FLAGS else 1
+    rest = args[index + 1:]
+    return rest[1:] if rest[:1] == ["--"] else rest
+
+
+class _Heredoc(NamedTuple):
+    tag: str
+    quoted: bool
+    indented: bool  # `<<-`
+    pipeline: int
+    since: int  # the command that opens it, among those of its level
+
+
+class _Scanner:
+    """Reads a line the way the shell does: see shell_commands."""
+
+    def __init__(self, text: str):
+        self.text = text
+        self.commands: list[ShellCommand] = []
+
+    def single(self, i: int, ansi: bool = False) -> int:
+        """After the `'` that closes the string whose content starts at `i`."""
+        while True:
+            close = self.text.find("'", i)
+            if close < 0:
+                raise _Unclosed
+            slashes = 0
+            while ansi and close - slashes > i and self.text[close - slashes - 1] == "\\":
+                slashes += 1
+            if slashes % 2 == 0:
+                return close + 1
+            i = close + 1
+
+    def braces(self, i: int, depth: int, around: tuple) -> int:
+        """After the `}` that closes the `${` whose content starts at `i`."""
+        if depth > MAX_NESTING:
+            raise _Unclosed
+        while i < len(self.text):
+            c = self.text[i]
+            if c == "}":
+                return i + 1
+            if c == "\\":
+                i += 2
+            elif c == "'":
+                close = self.text.find("'", i + 1)
+                i = close + 1 if close >= 0 else i + 1
+            elif c == '"':
+                i = self.double(i + 1, depth, around, [])
+            elif c == "$" and self.text[i + 1:i + 2] in ("(", "{"):
+                i = self.expansion(i, depth, around)
+            else:
+                i += 1
+        raise _Unclosed
+
+    def expansion(self, i: int, depth: int, around: tuple) -> int:
+        """After the `$(…)` or `${…}` that starts at `i`."""
+        read = self.line if self.text[i + 1] == "(" else self.braces
+        return read(i + 2, depth + 1, around)
+
+    def double(self, i: int, depth: int, around: tuple, value: list[str]) -> int:
+        """After the `"` that closes the string whose content starts at `i`."""
+        text = self.text
+        while i < len(text):
+            c = text[i]
+            if c == '"':
+                return i + 1
+            if c == "\\":
+                value.append(text[i + 1:i + 2] if text[i + 1:i + 2] in ('"', "\\", "$", "`") else text[i:i + 2])
+                i += 2
+            elif c == "$" and text[i + 1:i + 2] in ("(", "{"):
+                end = self.expansion(i, depth, around)
+                value.append(text[i:end])
+                i = end
+            elif c == "$":
+                value.append(c)
+                i += 1
+            else:
+                end = _DOUBLE_RUN.match(text, i).end()
+                value.append(text[i:end])
+                i = end
+        raise _Unclosed
+
+    def heredoc_end(self, i: int, heredoc: _Heredoc, depth: int, around: tuple) -> int:
+        """After the closing tag of a heredoc whose body starts at `i`; `i` itself if it
+        does not close. With a bare tag the shell runs the `$(…)` of the body."""
+        close = re.compile(r"^[ \t]*" + re.escape(heredoc.tag) + r"[ \t\r]*$", re.M).search(self.text, i)
+        if close is None:
+            return i
+        if not heredoc.quoted:
+            at = self.text.find("$(", i, close.start())
+            while at >= 0:
+                end = at + 2
+                if self.text[at - 1] != "\\":
+                    try:
+                        end = self.expansion(at, depth, around)
+                    except _Unclosed:
+                        pass
+                at = self.text.find("$(", end, close.start())
+        return close.end()
+
+    def line(self, i: int, depth: int = 0, around: tuple = (), array: bool = False) -> int:
+        """Reads commands from `i` to the end or, in a substitution, to its `)`. `around`:
+        the words so far of the commands this substitution is an argument of. `array`:
+        the words of `X=(…)`, which are not commands."""
+        if depth > MAX_NESTING:
+            raise _Unclosed
+        text = self.text
+        words: list[ShellWord] = []
+        value: list[str] = []
+        start = begin = -1  # of the word, of the command
+        opened = pipeline = 0
+        cases: list[bool] = []  # the open `case`s: is the pattern of a branch still to be closed?
+        patterns = len(self.commands)  # where the patterns of a `case` branch would start
+        level: list[tuple[int, list[str]]] = []  # the commands of this level, with their pipeline
+        heredocs: list[_Heredoc] = []
+        after_paren = False
+        target = here = None  # the redirection the next word belongs to; the here-string
+
+        def end_word(at: int) -> None:
+            nonlocal start, value, target, here
+            if start < 0:
+                return
+            word = "".join(value)
+            if target is None:
+                words.append(ShellWord(start, at, word))
+            elif target in ("<<", "<<-"):
+                quoted = any(c in "'\"\\" for c in text[start:at])
+                heredocs.append(_Heredoc(word, quoted, target == "<<-", pipeline, len(level)))
+            elif target == "<<<":
+                here = word
+            start, value, target = -1, [], None
+
+        def end_command(at: int) -> None:
+            nonlocal words, after_paren, target, begin, patterns, here
+            end_word(at)
+            if len(words) > 2 and words[0].value == "function":  # `function f { rm …`
+                words = words[2:]
+                begin = words[0].start
+            if words and not array:
+                self.commands.append(ShellCommand(begin, at, tuple(words), after_paren, here))
+                values = [w.value for w in words]
+                level.append((pipeline, values))
+                first = next((v for v in values if v not in SHELL_KEYWORDS), "")
+                if first == "case":
+                    cases.append(True)
+                    patterns = len(self.commands)
+                elif first == "esac" and cases:
+                    cases.pop()
+                after_paren = False
+            words, target, begin, here = [], None, -1, None
+
+        try:
+            while i < len(text):
+                c = text[i]
+                if begin < 0 and c not in " \t\r\n;&|()#":
+                    begin = i
+                if c in " \t\r":
+                    end_word(i)
+                    i += 1
+                elif c in "<>" or (c == "&" and text[i + 1:i + 2] == ">"):
+                    begin = i if begin < 0 else begin
+                    if c != "&" and text[i + 1:i + 2] == "(":
+                        start = i if start < 0 else start
+                        end = self.line(i + 2, depth + 1, around)
+                        value.append(text[i:end])
+                        i = end
+                        continue
+                    if start >= 0 and "".join(value).isdigit():
+                        start, value = -1, []  # `2>`: the descriptor
+                    end_word(i)
+                    target = _REDIRECT_OPERATOR.match(text, i).group()
+                    i += len(target)
+                elif c in ";&|\n":
+                    end_command(i)
+                    separator = _SEPARATOR.match(text, i).group()
+                    i += len(separator)
+                    if separator not in ("|", "|&"):
+                        pipeline += 1
+                    if separator.startswith((";;", ";&")) and cases:
+                        cases[-1], patterns = True, len(self.commands)
+                    if separator != "\n":
+                        after_paren = False
+                    for heredoc in heredocs if separator == "\n" else ():
+                        receivers = [v for p, v in level[heredoc.since:] if p == heredoc.pipeline]
+                        if not any(runs_its_stdin(v) for v in (*receivers, *([w.value for w in ws] for ws in around))):
+                            i = self.heredoc_end(i, heredoc, depth, around)
+                    if separator == "\n":
+                        heredocs = []
+                elif c == "(" and start >= 0 and value and value[-1].endswith("=") and ASSIGNMENT.fullmatch("".join(value)):
+                    end = self.line(i + 1, depth + 1, around, array=True)
+                    value.append(text[i:end])
+                    i = end
+                elif c == "(":
+                    end_command(i)
+                    opened += 1
+                    i += 1
+                elif c == ")":
+                    end_command(i)
+                    i += 1
+                    if opened:
+                        opened -= 1
+                    elif cases and cases[-1]:
+                        del self.commands[patterns:]  # `a|b)`: patterns, not commands
+                        cases[-1] = False
+                    elif depth and not cases:
+                        return i
+                    after_paren = True
+                elif c == "#" and start < 0:
+                    newline = text.find("\n", i)
+                    i = len(text) if newline < 0 else newline
+                else:
+                    start = i if start < 0 else start
+                    inside = (*around, words) if c in '"$' and words else around
+                    following = text[i + 1:i + 2]
+                    if c == "'":
+                        end = self.single(i + 1)
+                        value.append(text[i + 1:end - 1])
+                        i = end
+                    elif c == '"':
+                        i = self.double(i + 1, depth, inside, value)
+                    elif c == "\\":
+                        value.append(following.replace("\n", ""))
+                        i += 2
+                    elif c == "$" and following == "'":
+                        end = self.single(i + 2, ansi=True)
+                        value.append(_ansi_text(text[i + 2:end - 1]))
+                        i = end
+                    elif c == "$" and following == '"':
+                        i = self.double(i + 2, depth, inside, value)
+                    elif c == "$" and following in ("(", "{") and following:
+                        end = self.expansion(i, depth, inside)
+                        value.append(text[i:end])
+                        i = end
+                    elif (run := _BARE_RUN.match(text, i)) is not None:
+                        value.append(run.group())
+                        i = run.end()
+                    else:
+                        value.append(c)
+                        i += 1
+            if depth:
+                raise _Unclosed
+            return i
+        finally:
+            # Also when a quote does not close: what came before it is a command.
+            end_command(min(i, len(text)))
+
+
+_ANSI_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|([0-7]{1,3})|(.))", re.S)
+_ANSI_VALUES = {"n": "\n", "t": "\t", "r": "\r"}
+
+
+def _ansi_text(raw: str) -> str:
+    """The text of `$'a\\nb'`, `$'\\x72m'`."""
+    def value(m: re.Match) -> str:
+        if m[4]:
+            return _ANSI_VALUES.get(m[4], m[4])
+        return chr(int(m[1] or m[2], 16) if m[1] or m[2] else int(m[3], 8))
+    return _ANSI_ESCAPE.sub(value, raw)
+
+
+@functools.lru_cache(maxsize=256)
+def shell_commands(text: str) -> tuple[ShellCommand, ...]:
+    """The simple commands of `text`, with the position of each word and without the
+    redirections, in the order they are written.
+
+    Quotes, escapes, comments and nested `$(…)`, `<(…)` are followed as the shell does,
+    also inside double quotes: a command in a substitution is in the list, and the
+    command around it goes on after the `)`. The words of an array, the patterns of a
+    `case` and the body of a heredoc that no shell receives are not commands. Where
+    the text stops making sense (an unclosed quote) the list ends with what was read
+    before: whoever uses it may only add to a judgement, never take away."""
+    scanner = _Scanner(text)
+    try:
+        scanner.line(0)
+    except (_Unclosed, RecursionError):
+        pass
+    return tuple(scanner.commands)
+
+
+PRIVILEGED = frozenset({"sudo", "doas"})
+FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+# The rules know these in front of a command, and a loop is recognized by its `do`.
+KNOWN_IN_FRONT = frozenset({"do", "then", "else", "{"})
+# The commands some rule looks for by their position, and those that move a relative path.
+POSITION_MATTERS = frozenset({"cd", "pushd", "rm", "unlink", "shred", "find", "eval", "ssh", "bash", "sh", "zsh", "dash", "ksh", "ash"})
+_SUBSTITUTION = re.compile(r"[$<>]\(|`")
+_PUNCTUATION = re.compile(r"[\s;&|()<>]")
+
+
+def plain_command(values: list[str]) -> tuple[list[str], int | None]:
+    """The real command of `values` and how many words stand before it; None instead of
+    the number if its words are not those of the line (`env -S '…'`, `watch '…'`)."""
+    command, _ = real_command(values)
+    skipped = len(values) - len(command)
+    if skipped < 0 or command != values[skipped:]:
+        return command, None
+    if any(os.path.basename(v) in SHELL_STRING_LAUNCHERS and _in_command_position(values, n) for n, v in enumerate(values[:skipped])):
+        return command, None
+    return command, skipped
+
+
+def _in_command_position(values: list[str], n: int) -> bool:
+    """Is the word `n` run, and not an assignment or the value of an option in front?"""
+    return ASSIGNMENT.match(values[n]) is None and real_command([*values[:n], "x"])[0] == ["x"]
+
+
+def privileged(values: list[str]) -> bool:
+    """Does the command go through `sudo` or `doas`? Not `SUDO=/usr/bin/sudo`, not
+    `flock /tmp/sudo ls`, and not the word alone, which runs nothing."""
+    return any(os.path.basename(v) in PRIVILEGED and _in_command_position(values, n) for n, v in enumerate(values[:-1]))
+
+
+def program_name(name: str) -> str:
+    return os.path.basename(name) if name.startswith(SYSTEM_PROGRAMS) else name
+
+
+def unwrapped(text: str) -> str:
+    """`text` with its commands written plainly: without the keywords, assignments and
+    launchers in front, and with the program by its bare name. `sudo` and `doas` stay,
+    as `sudo`. The same text if no command that a rule looks for is written otherwise.
+
+    The rules on deletions and shells find a command by a regex that lists what may
+    stand before it, and every word missing from the list was a hole: up to 0.13.4
+    `rm -rf "$X"` was denied, and passed after `if`, `!`, `nice`, `command -p`, a `case`
+    pattern, `FOO="a b"`, or written `/bin/rm`, `\\rm`, `'rm'` (PR #3, whose 108 cases
+    showed 60 still open on 2026-12-22). real_command already knows what stands before
+    a command. Here it rewrites the line, and check_shell_line judges both readings:
+    this one can only add a block or a confirmation.
+
+    The commands inside a substitution have changes of their own, so no change covers
+    a substitution: the first draft did, and ate the characters that followed."""
+    edits: list[tuple[int, int, str, int]] = []  # start, end, new text, end of the command
+    matters = False
+    for shell_command in shell_commands(text):
+        words, values = shell_command.words, shell_command.values
+        command, skipped = plain_command(values)
+        if not command:
+            continue
+        name = program_name(command[0])
+        sudo = "sudo " if privileged(values) else ""
+        front = values if skipped is None else values[:skipped]
+        # `… | xargs bash -c` is not `… | bash`: the pipe carries arguments, not code.
+        lead = "; " if shell_command.after_paren or any(os.path.basename(v) == "xargs" for v in front) else ""
+        start, end = shell_command.start, shell_command.end
+        if name == "trap" and command[1:2] and command[1][:1] not in ("", "-"):
+            further = [c for c in shell_commands(command[1]) if _goes_further(c.values)]
+            if further:
+                edits.append((start, start, "".join(f"; {unwrapped(command[1][c.start:c.end])} " for c in further) + "; ", end))
+                matters = True
+            continue
+        if skipped is None:
+            # `env -S 'rm -rf x'`, `watch 'rm -rf x'`: the string is a line of its own.
+            plain = lead + sudo + unwrapped(" ".join([name, *command[1:]]))
+            replaced = _SUBSTITUTION.search(text, start, end) is None
+            edits.append((start, end, plain, end) if replaced else (start, start, plain + " ; ", end))
+            matters = True
+            continue
+        if name == "find" and any(v == "-delete" or v in FIND_EXEC for v in command):
+            if text[:start].rstrip(" \t").endswith("\n"):
+                lead = "; "  # FIND_DELETE does not look at the start of a line: it may be quoted text
+            found = _plain_find(text, words[skipped:], command)
+            edits += [(*edit, end) for edit in found]
+            matters = matters or bool(found)
+        word = words[skipped]
+        if _PUNCTUATION.search(name):
+            name = text[word.start:word.end]
+        if values[0] in KNOWN_IN_FRONT and not sudo:
+            lead += values[0] + " "
+        inner = [w.end for w in words[:skipped] if _SUBSTITUTION.search(text, w.start, w.end)]
+        if inner:
+            # ` (`, not `; `: after `S=$(mktemp -d) nice rm -rf $S` the S of the rm is the old one.
+            start, lead = inner[-1], " ("
+        if lead + sudo + name != text[start:word.end]:
+            edits.append((start, word.end, lead + sudo + name, end))
+            matters = matters or bool(sudo) or name in POSITION_MATTERS
+    return _edited(text, edits) if matters else text
+
+
+_OWN_VARIABLE = re.compile(r"\$\{?(?!HOME\b)[A-Za-z_]\w*\}?(?:/|$)")
+
+
+def _goes_further(values: list[str]) -> bool:
+    """Of the string of a `trap`: is it more than the cleanup of what the script made?
+
+    `trap 'rm -rf "$T"' EXIT` stands in every script with a temporary folder, often
+    before T is set or after an assignment the rules do not follow: read as a command
+    it would be denied. What is read is a deletion by name (`~`, `$HOME/x`), a sudo."""
+    command = plain_command(values)[0]
+    if privileged(values):
+        return True
+    name = program_name(command[0]) if command else ""
+    if name == "rm" and RM_RECURSIVE_FLAG.search(" " + " ".join(command[1:])) is None:
+        return False
+    if name in ("rm", "find"):
+        targets = [v for v in command[1:] if not v.startswith("-")]
+        return not all(_OWN_VARIABLE.match(v) for v in (targets[:1] if name == "find" else targets))
+    return name in POSITION_MATTERS
+
+
+def _edited(text: str, edits: list[tuple[int, int, str, int]]) -> str:
+    """`text` with the changes made; one that falls inside another goes on a line of its
+    own at the end, with the rest of its command."""
+    pieces, rest, at = [], [], 0
+    for start, end, plain, command_end in sorted(edits, key=lambda e: (e[0], -e[1])):
+        if start < at:
+            rest.append("\n" + plain + text[end:command_end])
+            continue
+        pieces += [text[at:start], plain]
+        at = end
+    return "".join([*pieces, text[at:], *rest])
+
+
+def _plain_find(text: str, words: tuple[ShellWord, ...], values: list[str]) -> list[tuple[int, int, str]]:
+    """The changes that let the rule on `find` read a whole one: `-execdir command rm` as
+    `-exec rm`, the `\\;` that ends an action as `+`, and the separators in a quoted
+    pattern (`-regex '.*\\(a\\|b\\)'`) as `_`. The rule stops at the first `;` or `|`."""
+    edits: list[tuple[int, int, str]] = []
+    at = 0
+    while at < len(values):
+        word, value = words[at], values[at]
+        raw = text[word.start:word.end]
+        at += 1
+        if value in FIND_EXEC:
+            stop = next((n for n in range(at, len(values)) if values[n] in (";", "+")), len(values))
+            action = values[at:stop]
+            command, _ = real_command(action)
+            skipped = len(action) - len(command)
+            if command and command == action[skipped:]:
+                name = program_name(command[0])
+                sudo = "sudo " if privileged(action) else ""
+                if (sudo or name == "rm") and (value, action[0]) != ("-exec", name):
+                    edits.append((word.start, words[at + skipped].end, f"-exec {sudo}{name}"))
+            at = stop
+        elif value == ";":
+            edits.append((word.start, word.end, "+"))
+        elif _SUBSTITUTION.search(raw) is None and re.search(r"[;&|()\n]", raw):
+            edits.append((word.start, word.end, re.sub(r"[;&|()\n]", "_", raw)))
+    return edits
+
+
+def shell_strings(text: str, remote: bool = True) -> list[str]:
+    """The strings the line passes to a shell, found command by command: `bash -c '…'`
+    with any options (`-euo pipefail -c`), `eval …`, `ssh host …`, `bash <<< '…'`,
+    also as the action of a `find -exec`. See inline_shell_payloads."""
+    found: list[str] = []
+
+    def read(command: list[str], here: str | None = None) -> None:
+        if not command:
+            return
+        name, args = os.path.basename(command[0]), command[1:]
+        if name in SHELL_INTERPRETERS:
+            index, code = 0, False
+            while index < len(args) and args[index][:1] in ("-", "+") and len(args[index]) > 1:
+                option = args[index]
+                index += 1
+                if option == "--":
+                    break
+                if option in SHELL_OPTIONS_WITH_ARGUMENT:
+                    index += 1
+                elif not option.startswith("--"):
+                    code = code or (option[0] == "-" and "c" in option)
+                    if option[-1] in "oO":
+                        index += 1
+            if code and index < len(args):
+                found.append(args[index])
+            elif here is not None and shell_operand(args) == "-":
+                found.append(here)
+        elif name == "eval" and args:
+            found.append(" ".join(args))
+        elif name == "ssh" and remote and (rest := ssh_command(args)):
+            found.append(" ".join(rest))
+        elif name == "find":
+            at = 0
+            while at < len(args):
+                at += 1
+                if args[at - 1] in FIND_EXEC:
+                    stop = next((n for n in range(at, len(args)) if args[n] in (";", "+")), len(args))
+                    read(without_prefixes(args[at:stop]))
+                    at = stop
+
+    for shell_command in shell_commands(text):
+        read(plain_command(shell_command.values)[0], shell_command.here)
+    return found
+
+
+def joined_lines(text: str) -> str:
+    """`text` with the lines that a `\\` continues made one, as the shell does: not after
+    `\\\\`, an escaped backslash, and not in a comment, which ends with its line.
+    `echo a #\\` newline `rm .guardrail.json` was read as one comment (PR #3). In a
+    single-quoted string, where the shell keeps both characters, a space stands for
+    them: the text of `sed 'a\\` newline `…'` is not a command. The body of a heredoc
+    does not count for the quotes."""
+    bodies = {m.start("body"): m.end("body") for m in HEREDOC.finditer(text)} if "<<" in text else {}
+    pieces: list[str] = []
+    state, i, start = "", 0, 0
+    while i < len(text):
+        if state != "'" and (end := bodies.get(i, i)) > i:
+            state, i = "", end
+            continue
+        c = text[i]
+        if c == "\\" and state != "#":
+            if text[i + 1:i + 2] == "\n":
+                # `r\\` newline `m` is rm. Elsewhere a space, like the other reading: the same text.
+                glued = state != "'" and text[i - 1:i].strip() and text[i + 2:i + 3].strip()
+                pieces.append(text[start:i] + ("" if glued else " "))
+                start = i + 2
+                i += 2
+            else:
+                i += 1 if state == "'" else 2
+            continue
+        if state == "#":
+            state = "" if c == "\n" else state
+        elif state == "'":
+            state = "" if c == "'" else state
+        elif not state and text.startswith("$'", i):
+            try:
+                i = _Scanner(text).single(i + 2, ansi=True)
+            except _Unclosed:
+                break
+            continue
+        elif c == '"':
+            state = "" if state else c
+        elif not state and c == "'":
+            state = c
+        elif not state and c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()"):
+            state = c
+        i += 1
+    return "".join(pieces) + text[start:]
+
+
 IN_PLACE_FLAG = re.compile(r"^--in-place|^-[a-zA-Z]*i")
 # Code (Python, JavaScript) that writes, deletes or moves files. Deliberately
 # broad: a false alarm here only falls back to the cautious behaviour of before.
@@ -1807,7 +2420,7 @@ def judge_write_target(target: str, cwd: str) -> None:
     # Also where it leads: `note.json` can be a link to .guardrail.json.
     try:
         real = as_path(target, cwd).resolve()
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         real = None
     match = PROTECTED_PATH.search(target)
     if not match and cwd and real is not None:
@@ -1824,6 +2437,23 @@ def judge_write_target(target: str, cwd: str) -> None:
 
 
 def check_protected_writes(text: str, cwd: str = "", top: bool = False) -> None:
+    """See _protected_writes. The same text is asked about twice, by the rules that hold in
+    every folder and by those of an active project: on a large script it was most of the
+    time of the hook (2026-12-22)."""
+    if (found := _protected_writes_verdict(text, cwd, top)) is not None:
+        raise Decision(found.verdict, found.reason)
+
+
+@functools.lru_cache(maxsize=64)
+def _protected_writes_verdict(text: str, cwd: str, top: bool) -> Decision | None:
+    try:
+        _protected_writes(text, cwd, top)
+    except Decision as found:
+        return found
+    return None
+
+
+def _protected_writes(text: str, cwd: str, top: bool) -> None:
     """Writes and removals of the files that govern guardrail and Claude Code.
 
     The segments are two series. First those of shell_segments, which cuts at every `;`,
@@ -1835,6 +2465,7 @@ def check_protected_writes(text: str, cwd: str = "", top: bool = False) -> None:
     `top`: `text` is the command line itself, not the payload of a `bash -c` or a
     launched script. Only there the first command of each series is `leading`.
     """
+    verdicts = Verdicts()
     text = judge_inline_code(text)
     blind = shell_segments(text)
     real = real_segments(text) or []
@@ -1868,9 +2499,10 @@ def check_protected_writes(text: str, cwd: str = "", top: bool = False) -> None:
                 "through the confirmation. If a copy is needed, use cp without -l/-s. (guardrail: RULES-CORE.md 8)"
             )
         for target in write_targets(segment, leading):
-            judge_write_target(target, cwd)
+            verdicts.run(judge_write_target, target, cwd)
     for target in unsegmented_redirect_targets(text):
-        judge_write_target(target, cwd)
+        verdicts.run(judge_write_target, target, cwd)
+    verdicts.settle()
 
 
 # ---------------------------------------------------------------------------
@@ -1994,8 +2626,8 @@ INTERPRETERS_WITHOUT_SHELL = re.compile(r"python[\d.]*|node|Rscript")
 
 
 SCRIPT_BY_INTERPRETER = re.compile(
-    r"(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?P<interp>(?:ba|z|da|k)?sh|python3?|node|php|perl|ruby)\s+"
-    r"(?P<flags>(?:-[\w=-]+\s+)*)(?P<path>[^\s;&|()-][^\s;&|()]*)"
+    r"(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?P<interp>(?:ba|z|da|k)?sh|python3?|node|php|perl|ruby)[ \t]+"
+    r"(?P<flags>(?:-[\w=-]+[ \t]+)*)(?P<path>[^\s;&|()-][^\s;&|()]*)"
 )
 SCRIPT_DIRECT = re.compile(r"(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?P<path>(?:\./|\.\./|~/)[^\s;&|()]+)")
 SCRIPT_SOURCED = re.compile(r"(?:^|[;&|(\n]\s*)(?:source|\.)\s+(?P<path>[^\s;&|()]+)")
@@ -4034,7 +4666,7 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
         rules = config if shell else {**config, "ask_commands": []}
         code = without_comment_lines(content, path, shell)
         try:
-            if not in_time(lambda: check_bash(code, rules, cwd, depth=1), SCAN_SECONDS):
+            if not in_time(lambda: check_bash(code, rules, cwd, depth=1, shell=shell), SCAN_SECONDS):
                 unscanned.append((path, f"reading its {len(content) // 1024} KiB takes longer than the hook has"))
         except Decision as found:
             # `deny_commands` is not exempted: it is the "this is never launched"
@@ -4074,6 +4706,20 @@ MAX_DEPTH = 4
 
 
 def inline_shell_payloads(text: str, remote: bool = True) -> list[str]:
+    """The strings the line passes to a shell: those of shell_strings, and those that the
+    older reading finds (_payloads_by_tokens), which stops at the first quote it
+    cannot pair and does not know `bash -euo pipefail -c`, `D=$(date); ssh …`,
+    `out="$(ssh …)"` or `\\$X` between double quotes (review of 2026-12-22). The older
+    one stays because it reads some lines the shell would refuse."""
+    return list(_inline_shell_payloads(text, remote))
+
+
+@functools.lru_cache(maxsize=256)
+def _inline_shell_payloads(text: str, remote: bool) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(shell_strings(text, remote) + _payloads_by_tokens(text, remote)))
+
+
+def _payloads_by_tokens(text: str, remote: bool = True) -> list[str]:
     """The code passed to a shell as a string: `bash -c "…"`, `sh -c '…'`,
     `eval …`, `ssh host "…"`.
 
@@ -4207,7 +4853,9 @@ def check_inline_shell(text: str, config: dict, cwd: str, depth: int, inherited:
     # change what the project's anchored rules (`^…`) match.
     names = TempNames(text, inherited)
     tainted = names.hard or bool(names.opaque)
-    for payload in inline_shell_payloads(text):
+    verdicts = Verdicts()
+
+    def judge(payload: str) -> None:
         try:
             check_bash(payload, config, cwd, depth + 1, tainted)
         except Decision as found:
@@ -4216,6 +4864,10 @@ def check_inline_shell(text: str, config: dict, cwd: str, depth: int, inherited:
                 f"inside a string passed to a shell ({payload[:70]!r}): {found.reason}",
             ) from None
 
+    for payload in inline_shell_payloads(text):
+        verdicts.run(judge, payload)
+    verdicts.settle()
+
 
 def shell_text(cmd: str) -> str:
     """The text the built-in rules read: see `check_bash`, which builds it step by step."""
@@ -4223,8 +4875,29 @@ def shell_text(cmd: str) -> str:
     return quiet_quoted_arguments(backticks_to_substitutions(text))
 
 
-def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0, inherited: bool = False) -> None:
-    text = strip_data_heredocs(re.sub(r"\\\n", " ", cmd))
+def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0, inherited: bool = False, shell: bool = True) -> None:
+    """`shell=False` for the text of a Python, Node or PHP script: the rules look for
+    their patterns in it, but its lines are not commands to be rewritten (unwrapped)."""
+    verdicts = Verdicts()
+    readings = line_readings(cmd)
+    for text in readings:
+        # The commands are written plainly (unwrapped) in the last reading only, which is
+        # the one the shell makes.
+        verdicts.run(check_text, strip_data_heredocs(text), config, cwd, depth, inherited, shell and text is readings[-1])
+    verdicts.settle()
+
+
+def line_readings(cmd: str) -> list[str]:
+    """`cmd` with every `\\` newline made a space, as the rules always read it, and as the
+    shell joins the lines, if it is not the same."""
+    simple = re.sub(r"\\\n", " ", cmd)
+    if simple == cmd:
+        return [cmd]
+    exact = joined_lines(cmd)
+    return [simple] if exact == simple else [simple, exact]
+
+
+def check_text(text: str, config: dict, cwd: str, depth: int, inherited: bool, shell: bool) -> None:
     # What the code of a heredoc or of `-c`/`-e` launches is judged first. A block
     # stops there; a confirmation waits for the rules on the line, which may block:
     # `["git", "push", "origin", "--delete", "x"]` asks, and a `git clean -x` after
@@ -4238,12 +4911,12 @@ def check_bash(cmd: str, config: dict, cwd: str = "", depth: int = 0, inherited:
             if found.verdict == "deny":
                 raise
             suspended = suspended or found
-    check_shell_line(text, config, cwd, depth, inherited)
+    check_shell_line(text, config, cwd, depth, inherited, shell)
     if suspended is not None:
         raise suspended
 
 
-def check_shell_line(text: str, config: dict, cwd: str, depth: int, inherited: bool) -> None:
+def check_shell_line(text: str, config: dict, cwd: str, depth: int, inherited: bool, shell: bool) -> None:
     """The rules of check_bash on the line itself, heredoc bodies stripped as each
     rule requires."""
     # The project regexes look at the text without the bodies of the heredocs directed
@@ -4259,12 +4932,32 @@ def check_shell_line(text: str, config: dict, cwd: str, depth: int, inherited: b
     if (pattern := matches_any(config["deny_commands"], rules_text)):
         deny(f"command forbidden by the project configuration (.guardrail.json, rule {pattern!r}).")
 
-    check_inline_shell(text, config, cwd, depth, inherited)
+    # The line as it is written, then with its commands written plainly: see unwrapped.
+    # The first reading comes first: whatever happens to the second, its blocks hold.
+    verdicts = Verdicts()
+    verdicts.run(check_built_in_rules, text, config, cwd, depth, inherited)
+    if shell and (plain := unwrapped(text)) != text:
+        verdicts.run(check_built_in_rules, plain, config, cwd, depth, inherited, False)
+    if shell and any(privileged(command.values) for command in shell_commands(text)):
+        verdicts.ask(SUDO_ASKS)
+    if (pattern := matches_any(config["ask_commands"], rules_text)):
+        verdicts.ask(f"command that requires confirmation per the project configuration (rule {pattern!r}).")
+    verdicts.settle()
+
+
+SUDO_ASKS = "sudo: a privileged command. What does it do, and why does it need root? Confirm."
+
+
+def check_built_in_rules(text: str, config: dict, cwd: str, depth: int, inherited: bool, scripts: bool = True) -> None:
+    """The rules that do not come from the project, on one reading of the line."""
+    verdicts = Verdicts()
+    run, ask = verdicts.run, verdicts.ask
+    run(check_inline_shell, text, config, cwd, depth, inherited)
     # What check_inline_shell has just judged is not judged again from outside;
     # beyond MAX_DEPTH it judged nothing, and everything is read from here.
-    check_rm(text, checked_payload_spans(text) if depth < MAX_DEPTH else None, inherited)
-    check_secret_reads(text)
-    check_protected_writes(text, cwd, top=depth == 0)
+    run(check_rm, text, checked_payload_spans(text) if depth < MAX_DEPTH else None, inherited)
+    run(check_secret_reads, text)
+    run(check_protected_writes, text, cwd, depth == 0)
 
     # System destruction or supply chain
     if re.search(r"\bsudo\s+rm\b", text):
@@ -4329,23 +5022,22 @@ def check_shell_line(text: str, config: dict, cwd: str, depth: int, inherited: b
         ask("docker with the home or the root mounted in the container: from inside, no rule applies any more. Mount a project directory. Confirm?")
 
     # SQL from the command line
-    check_sql_cli(text, config)
+    run(check_sql_cli, text, config)
 
     # Invoked scripts: they are read and scanned with the same rules
-    if depth == 0:
-        check_launched_scripts(text, config, cwd)
+    if depth == 0 and scripts:
+        run(check_launched_scripts, text, config, cwd)
 
     # Rule 5 for deletions. Here, after every block: a confirmation raised earlier
     # would answer for the whole command.
     if depth == 0:
-        check_rm_outside_project(text, cwd)
+        run(check_rm_outside_project, text, cwd)
 
     # Privileges: never silently
-    if re.search(r"(?:^|[;&|(]\s*)sudo\b", text):
-        ask("sudo: a privileged command. What does it do, and why does it need root? Confirm.")
-
-    if (pattern := matches_any(config["ask_commands"], rules_text)):
-        ask(f"command that requires confirmation per the project configuration (rule {pattern!r}).")
+    # `(sudo, by hand)` and `sudo = "…"` in the text of a program are prose and a variable.
+    if re.search(r"(?:^|[;&|(]\s*|\s-(?:exec|ok)(?:dir)?\s+)sudo\b(?!\s*[,=+)])", text):
+        ask(SUDO_ASKS)
+    verdicts.settle()
 
 
 BUILT_CODE_TO_SHELL = re.compile(
@@ -4990,13 +5682,22 @@ def _check_write_guardrail(path: Path) -> None:
 def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0, in_script: bool = False) -> None:
     """From the shell, the same writes as `check_write_guardrail`, and the removal of
     .guardrail.json; also inside `bash -c "…"` and in the launched scripts."""
-    text = backticks_to_substitutions(strip_inert_heredocs(strip_data_heredocs(re.sub(r"\\\n", " ", cmd))))
+    verdicts = Verdicts()
+    for text in line_readings(cmd):
+        verdicts.run(_check_guardrail_text, text, cwd, depth, in_script)
+    verdicts.settle()
+
+
+def _check_guardrail_text(cmd: str, cwd: str, depth: int, in_script: bool) -> None:
+    text = backticks_to_substitutions(strip_inert_heredocs(strip_data_heredocs(cmd)))
     text = quiet_quoted_arguments(text)
-    check_protected_writes(text, cwd, top=depth == 0)
+    verdicts = Verdicts()
+    verdicts.run(check_protected_writes, text, cwd, depth == 0)
     if depth >= MAX_DEPTH:
+        verdicts.settle()
         return
     for payload in inline_shell_payloads(text):
-        check_bash_guardrail(payload, cwd, depth + 1, in_script)
+        verdicts.run(check_bash_guardrail, payload, cwd, depth + 1, in_script)
     # Every level, not only the first: a script can launch another one.
     kinds: dict[Path, str] = {}
     for path in invoked_scripts(text, cwd, kinds, by_words=not in_script):
@@ -5009,7 +5710,8 @@ def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0, in_script: boo
         except Decision as found:
             if found.verdict == "deny":
                 deny(f"the script {path.name} contains a forbidden command: {found.reason}")
-            ask(f"the script {path.name} touches the guardrail or Claude Code configuration — {found.reason}")
+            verdicts.ask(f"the script {path.name} touches the guardrail or Claude Code configuration — {found.reason}")
+    verdicts.settle()
 
 
 # The words without which no command can install an extension: runners, installers of

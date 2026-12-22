@@ -63,7 +63,7 @@ local Docker.
 | `curl … \| sh`, `wget … \| bash`, `base64 -d \| sh`, `echo … \| sh` | BLOCK |
 | `chmod 777`, `mkfs`, `dd of=/dev/…`, `wsl --unregister` | BLOCK |
 | `docker run -v ~:/…`, `-v /:/…`, `--mount source=/home/…`: the home directory or the root inside a container | CONFIRM |
-| `sudo <anything>` (except `sudo rm`, which is a block) | CONFIRM |
+| `sudo <anything>`, `doas …` (except `sudo rm`, which is a block) | CONFIRM |
 | An invoked script (`bash x.sh`, `./x.sh`, `cd dir && x.sh`, `source x.sh`, `python x.py`) that contains a command the hook would block | CONFIRM |
 | An invoked script the hook does not read to the end: over 256 KiB, or too slow to scan in the 10 seconds it has | CONFIRM; BLOCK if a command in `deny_commands` is found in it |
 | MCP call towards Azure and the like with `delete`/`purge`/`deallocate`… | CONFIRM; BLOCK if the server or the parameters are production |
