@@ -83,12 +83,12 @@ def main() -> int:
             case = json.loads(line.replace("@ROOT@", json.dumps(str(ROOT))[1:-1]))
             total += 1
             got, reason, rewritten_input = run_case(case)
-            command = (rewritten_input or {}).get("command") if case["tool_name"] == "Bash" else None
+            command = (rewritten_input or {}).get("command") if case["tool_name"] in ("Bash", "Monitor") else None
             # `reason_contains`: for the cases where *what* the hook says matters too,
             # not only the verdict (e.g. the notice that an allow_scripts entry no longer applies).
             expected_in_reason = case.get("reason_contains", "")
             ok = got == case["expect"] and expected_in_reason in reason
-            # `rewritten`: true if the Bash command must come out rewritten, false if untouched.
+            # `rewritten`: true if the command (Bash, Monitor) must come out rewritten, false if untouched.
             # `rewritten_excludes`: text that must not appear in the rewritten input
             # (a real term), nor in the reason.
             # `updated_input`: the fields the rewritten input must have (tools other than Bash).

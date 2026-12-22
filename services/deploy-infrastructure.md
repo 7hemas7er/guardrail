@@ -65,6 +65,7 @@ local Docker.
 | `docker run -v ~:/…`, `-v /:/…`, `--mount source=/home/…`: the home directory or the root inside a container | CONFIRM |
 | `sudo <anything>` (except `sudo rm`, which is a block) | CONFIRM |
 | An invoked script (`bash x.sh`, `./x.sh`, `source x.sh`, `python x.py`) that contains a command the hook would block | CONFIRM |
+| An invoked script the hook does not read to the end: over 256 KiB, or too slow to scan in the 10 seconds it has | CONFIRM; BLOCK if a command in `deny_commands` is found in it |
 | MCP call towards Azure and the like with `delete`/`purge`/`deallocate`… | CONFIRM; BLOCK if the server or the parameters are production |
 | MCP call with `deploy`/`update`/`scale`/`restart` on production | BLOCK |
 | Commands listed in the repo's `deny_commands` (e.g. retired promotion scripts) | BLOCK |
@@ -88,3 +89,9 @@ README). The approval is tied to the content: if the script changes, the
 confirmation comes back, with the notice that what is about to run is not what
 was read. Approving by name, without a fingerprint, would be exactly the
 2026-09-11 incident with a signature on top.
+
+A script over 256 KiB is not scanned, and the confirmation says so: up to 0.13.3 it
+passed in silence, whatever it held (docs/cases/2026-12-19-claude-code-changes.md).
+Only `deny_commands` is looked for in it. An approval by fingerprint exempts it like
+any other; over 2 MiB nothing is read and it asks every time. A compiled program
+launched directly (`./.venv/bin/python`) is not a script, and is not judged.

@@ -32,6 +32,10 @@ can say. `deny_commands` still wins: a forbidden command stays forbidden even
 inside an approved script, and the exemption covers only the content scan, not
 the command that launches it (`rm -rf "$X" && bash build.sh` stays blocked).
 
+A script over 256 KiB, or one the hook has no time to scan, asks for a confirmation
+whatever it contains, because nobody read it. The same entry exempts it; above 2 MiB
+nothing does. The init scripts of the version managers (`~/.nvm/nvm.sh`) need no entry.
+
 ## Agent extensions: `allow_extensions`
 
 A skill or a plugin is instructions and code the agent obeys in every later
@@ -75,17 +79,20 @@ What the hook does with it, in every folder, active or not:
 | `claude plugin update`, `claude plugin marketplace update`, `npx skills update` | blocked: an update is new content, and goes through `/guardrail:scan` again |
 | `git clone <url>` straight into a `.claude/skills` folder | blocked |
 
-The outcome is a block and not a confirmation because in auto mode a
-confirmation is granted by the agent itself.
+The outcome is a block and not a confirmation because a prompt shows the command,
+not what the extension contains: the approval has to follow a reading of it, and
+`/guardrail:scan` is where that happens.
 
 `allow_extensions` counts **only in `~/.guardrail.json`**. A project's
 `.guardrail.json` arrives with the project: if it counted, a cloned repository
 could approve the very skill it ships.
 
-At session start guardrail fingerprints the user-level skills (`~/.claude/skills`)
-and the installed plugins, and reports once per content those that are not
-approved. It is the only way to notice an install made by hand: `/plugin install`
-in the interface, or a command typed in a terminal, pass through no hook. Project
+At session start guardrail fingerprints the user-level skills (`~/.claude/skills`),
+the installed plugins and what Claude Code syncs from the claude.ai account
+(`<name>@synced`), and reports once per content those that are not approved. It is
+the only way to notice an install made by hand: `/plugin install` in the interface,
+or a command typed in a terminal, pass through no hook. Nor does a sync: what is
+turned on for the account is downloaded, and updated, when Claude Code starts. Project
 skills (`<repo>/.claude/skills`) stay out: they arrive with the code and are
 reviewed with it.
 

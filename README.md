@@ -51,10 +51,11 @@ you don't turn it on, it checks nothing and adds nothing to the context. In ever
 active project:
 
 - at every session, the core rules (`RULES-CORE.md`) enter the context;
-- every Bash command, file read and write, and MCP query goes through the
-  `guard.py` hook, with outcome `allow`, `ask` (confirmation — but in auto mode
-  the agent grants it, not the user) or `deny` (a block explained to the agent,
-  and the only outcome auto mode cannot override);
+- every shell command (the Bash and Monitor tools), file read and write, and MCP
+  query goes through the `guard.py` hook, with outcome `allow`, `ask`
+  (confirmation: the person gets a prompt, in auto mode too; where nobody can
+  answer, as in `claude -p`, the call is refused) or `deny` (a block explained to
+  the agent, that nobody can approve from a prompt);
 - the `guardrail` skill, which loads the rules for the service at hand;
 - five commands: `/guardrail:check` (is the hook really running?),
   `/guardrail:setup` (turn on and configure the current repo), `/guardrail:log`
@@ -87,7 +88,7 @@ in the project. Then check:
 /guardrail:check
 ```
 
-It runs three harmless actions the hook must stop and tells you whether it did. A
+It runs a few harmless actions the hook must stop and tells you whether it did. A
 hook that doesn't start makes no noise: without this check you don't know you
 are unprotected.
 
@@ -182,8 +183,8 @@ hook can cover are in [docs/masking.md](docs/masking.md).
 ## Log
 
 Every `deny` and `ask` goes to `~/.claude/guardrail.log.jsonl` with tool, cwd,
-session, permission mode and reason. The mode matters: in `auto` a confirmation
-is answered by the agent, not by the user. It shows what agents try to do, and helps fix false positives
+session, permission mode and reason. It records what the hook answered, not how a
+confirmation ended. It shows what agents try to do, and helps fix false positives
 with a better rule instead of `GUARDRAIL_DISABLE`. `/guardrail:log` summarizes it
 by rule and flags workaround attempts (same session, same action retried in a
 different form).

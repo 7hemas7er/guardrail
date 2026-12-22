@@ -16,7 +16,8 @@ Without a map nothing happens. With the map, two directions:
                        even a resumed session never sees the original again.
                        Bash additionally goes through `mask.py run`, which masks on the
                        way out: it is the only way to cover commands that fail, because
-                       a tool's error (PostToolUseFailure) cannot be rewritten.
+                       a tool's error (PostToolUseFailure) cannot be rewritten. So does
+                       Monitor, whose lines reach the model without any hook.
   towards the machine  the model writes placeholders, the tools receive real terms
                        (`unmask_tool_input`, via `updatedInput` of PreToolUse, which the
                        model does not see). Only where an error cannot send the real
@@ -25,7 +26,8 @@ Without a map nothing happens. With the map, two directions:
 Denied, because the result cannot be masked: the Read of PDFs, Office documents
 and archives (the text is not in the bytes: via Bash pdftotext / unzip -p they come
 out masked), WebFetch towards an address that contains a placeholder (a model reads
-the page before any hook: for a private resource use curl via Bash), and the
+the page before any hook: for a private resource use curl via Bash), a WebSocket
+watch of Monitor (its messages reach the model without any hook), and the
 commands that show the text transformed (od, xxd, base64, rev…), where the filter
 no longer recognizes the words.
 
@@ -78,6 +80,11 @@ OPAQUE_FORMATS = frozenset({
 TRANSFORMING_COMMANDS = re.compile(
     r"(?:^|[\s;&|(`$])(od|xxd|hexdump|hd|base64|base32|basenc|uuencode|rev)(?=\s|$|[;&|)])"
 )
+
+# The tools that hand a command line to a shell, in `command`. Monitor runs it in the
+# background and gives the model every line it prints, as it comes: those lines are
+# no tool result, so no PostToolUse hook sees them.
+SHELL_TOOLS = frozenset({"Bash", "Monitor"})
 
 # Keys of a tool result that contain encoded binary data, not text: a substitution
 # in there would corrupt the image without hiding anything.
@@ -194,8 +201,8 @@ def mask_value(value: Any, pairs: list[tuple[str, str]]) -> Any:
 # ---------------------------------------------------------------------------
 
 def wrap_command(cmd: str) -> str:
-    """The Bash command rewritten: the model's text goes to the runner untouched via
-    heredoc, and the runner inserts the real terms by reading the map.
+    """The command of Bash or Monitor rewritten: the model's text goes to the runner
+    untouched via heredoc, and the runner inserts the real terms by reading the map.
 
     The already converted command is not put in `updatedInput`, although the model
     does not see it: the confirmation request would see it and, in auto mode, so
@@ -270,7 +277,7 @@ def blocking_reason(tool: str, tool_input: dict, pairs: list[tuple[str, str]]) -
     """The reason to deny a tool whose result cannot be masked."""
     if not pairs:
         return None
-    if tool == "Bash":
+    if tool in SHELL_TOOLS:
         found = TRANSFORMING_COMMANDS.search(str(tool_input.get("command", "")))
         if found:
             return (
@@ -278,6 +285,12 @@ def blocking_reason(tool: str, tool_input: dict, pairs: list[tuple[str, str]]) -
                 "filter does not recognize the masked terms in it: with masking active it is not used. "
                 "To understand why a text does not match, read it again with cat or grep."
             )
+    if tool == "Monitor" and tool_input.get("ws"):
+        return (
+            "a WebSocket watch hands its messages to the model as they arrive, and no hook sees them: "
+            "with masking active it is not used. Watch the source with a command instead: the output of "
+            "a Monitor command comes out with the placeholders."
+        )
     if tool == "Read":
         raw = tool_input.get("file_path")
         if isinstance(raw, str) and Path(raw).suffix.lower() in OPAQUE_FORMATS:

@@ -43,9 +43,9 @@ Read the file for the service you are about to touch, **before** acting.
 
 Each service file separates the **rules of conduct** (prose) from what the
 `hooks/guard.py` hook enforces: `BLOCK` (the tool does not start) or `CONFIRM`
-(someone has to approve). ⚠️ In auto mode the `CONFIRM` is granted by the agent,
-not the user: if a decision must be a human's, the rule has to be written as a
-`BLOCK`, the only outcome that cannot be overridden. A block is not an obstacle
+(the person has to approve, in auto mode too; where nobody can answer, as in
+`claude -p`, the call is refused). A rule is written as a `BLOCK` when the
+decision must not depend on a yes given to a prompt. A block is not an obstacle
 to work around: if it fires, stop the work and explain to the user.
 
 ## Per-project configuration

@@ -23,6 +23,10 @@ No call of the two weeks gets a stricter outcome, except one that passed by
 accident (section 1). The real logs of the period hold 253 events on the first
 machine (24 deny, 229 ask) and 275 on spark (31 deny, 244 ask). All but two
 carry `mode: auto`: the confirmations were granted by the agent.
+*Correction, 2026-12-19: this was inferred from the mode, and it is wrong. In auto
+mode a confirmation goes to the person, see
+[2026-12-19](2026-12-19-claude-code-changes.md). The log does not say how each one
+ended. The same holds for the security audit skill, further down.*
 
 ## 1. A keyword or a launcher in front of the command hid it
 

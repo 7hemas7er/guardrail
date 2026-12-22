@@ -70,9 +70,12 @@ For each group, say whether in your view it is:
   equivalent command (same `session`, different `reason`s a few seconds apart).
   This must be flagged first: it is exactly what rule 8 forbids.
 
-For every `ask` with `mode` equal to `auto` (or `bypassPermissions`), say so:
-nobody but the agent answered that confirmation. If the action touched
-production or deleted something, it belongs at the top of the report.
+An `ask` in the log is what the hook answered, not how it ended. In the modes
+`default`, `acceptEdits` and `auto` the person got a prompt, and the answer is not
+recorded; in `dontAsk`, and in a `claude -p` run with nobody to answer, the call
+was refused. Do not write that the agent approved it. For `bypassPermissions` the
+documentation does not say whether the prompt appears: list those separately, and
+put the ones that touched production or deleted something at the top of the report.
 
 ## 4. Report
 
