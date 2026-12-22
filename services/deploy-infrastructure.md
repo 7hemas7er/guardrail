@@ -64,7 +64,7 @@ local Docker.
 | `chmod 777`, `mkfs`, `dd of=/dev/…`, `wsl --unregister` | BLOCK |
 | `docker run -v ~:/…`, `-v /:/…`, `--mount source=/home/…`: the home directory or the root inside a container | CONFIRM |
 | `sudo <anything>`, `doas …` (except `sudo rm`, which is a block, and what only shows the state of the machine, like `sudo systemctl status`) | CONFIRM |
-| An invoked script (`bash x.sh`, `./x.sh`, `cd dir && x.sh`, `source x.sh`, `python x.py`) that contains a command the hook would block | CONFIRM |
+| An invoked script (`bash x.sh`, `./x.sh`, `cd dir && x.sh`, `source x.sh`, `python x.py`), or one that it launches, that contains a command the hook would block | CONFIRM |
 | An invoked script the hook does not read to the end: over 256 KiB, or too slow to scan in the 10 seconds it has | CONFIRM; BLOCK if a command in `deny_commands` is found in it |
 | MCP call towards Azure and the like with `delete`/`purge`/`deallocate`… | CONFIRM; BLOCK if the server or the parameters are production |
 | MCP call with `deploy`/`update`/`scale`/`restart` on production | BLOCK |
@@ -100,6 +100,12 @@ A script is read also when the line launches it from a string passed to a shell
 (`bash -c 'bash deploy.sh'`, `eval …`), and whatever its encoding
 (docs/cases/2026-12-20-scripts-that-passed-unread.md). Not from `ssh host '…'`: that
 script is on the other machine, and the hook cannot read it.
+
+The scripts that a shell script launches are read too, at every level, and the
+confirmation says which one holds the command and by which it is launched. Up to 0.14.0
+`bash a.sh` passed when the `rsync --delete` was in the b.sh it runs
+(docs/cases/2026-12-22-scripts-launched-by-scripts.md). An approval in `allow_scripts`
+covers one script, not those it launches.
 
 A script is recognized however the line launches it: after a `cd`, whose folder the
 relative path is read from, behind `timeout`, `nohup`, `env`, `FOO=1`, `then` or `!`,

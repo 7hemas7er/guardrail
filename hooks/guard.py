@@ -231,6 +231,7 @@ SCRIPT_SEARCH_MAX_BYTES = 2 * 1024 * 1024
 # on: a script still being read at that point passes unseen. Seconds from the start by
 # which the scan of the scripts, and then the search for deny_commands, must be over.
 SCAN_SECONDS = 7.0
+MAX_SCRIPTS = 100  # read for one command, with those that a script launches
 SEARCH_SECONDS = 8.5
 STARTED = time.monotonic()
 
@@ -4303,6 +4304,21 @@ def shell_operand(args: list[str]) -> str | None:
     return "-" if "s" in letters or index >= len(args) else args[index]
 
 
+def script_operand(command: list[str]) -> tuple[str | None, str]:
+    """The script that a command, written plainly, runs, and how: "shell", "other", "sourced"
+    or "direct". "-" when the code comes from stdin, None when no script runs."""
+    first, name = command[0], os.path.basename(command[0])
+    if name in SHELL_INTERPRETERS:
+        return shell_operand(command[1:]), "shell"
+    if (interpreter := OTHER_INTERPRETER.fullmatch(name)):
+        return interpreter_operand(command[1:], INTERPRETER_OPTIONS[interpreter.group("name")]), "other"
+    if first in ("source", "."):
+        return (command[1] if len(command) > 1 else None), "sourced"
+    if "/" in first and not first.startswith(SYSTEM_PROGRAMS):
+        return first, "direct"
+    return None, ""
+
+
 def segment_words(segment: str) -> tuple[list[str], str | None]:
     """The words of a simple command without its redirections, and the file that
     `<` gives it as stdin. `segment` comes from real_segments: a `<` or `>` left in
@@ -4400,16 +4416,7 @@ def scripts_by_words(text: str, cwd: str) -> list[tuple[Path, str]]:
         if name == "cat":
             catted = [w for w in command[1:] if not w.startswith("-")]
             continue
-        if name in SHELL_INTERPRETERS:
-            operand, kind = shell_operand(command[1:]), "shell"
-        elif (interpreter := OTHER_INTERPRETER.fullmatch(name)):
-            operand, kind = interpreter_operand(command[1:], INTERPRETER_OPTIONS[interpreter.group("name")]), "other"
-        elif first in ("source", "."):
-            operand, kind = (command[1] if len(command) > 1 else None), "sourced"
-        elif "/" in first and not first.startswith(SYSTEM_PROGRAMS):
-            operand, kind = first, "direct"
-        else:
-            continue
+        operand, kind = script_operand(command)
         if operand == "-":
             names = ([stdin] if stdin else []) + piped
         else:
@@ -4480,6 +4487,74 @@ def invoked_scripts(
     for path, kind in scripts_by_words(text, cwd) if by_words else ():
         add(path, kind)
     return found
+
+
+# A folder that the script finds out when it runs: `$HERE`, `${0%/*}`, `$(dirname "$0")`,
+# `$(cd "$(dirname "$0")/.." && pwd)`. What may follow, `/lib/x.sh`, is literal.
+FOLDER_FOUND_AT_RUN_TIME = re.compile(r"(?:\$\w+|\$\{[^{}]*\}|\$\(.*\)|`[^`]*`)(?:/(?P<rest>[^$`*?\[\]{}]*))?", re.S)
+MACHINE_FOLDERS = (*SYSTEM_PROGRAMS, "/etc/")
+
+
+def scripts_launched_by(script: Path, code: str, cwd: str) -> list[tuple[Path, str]]:
+    """The scripts that a shell script runs in its turn, and how: (path, kind).
+
+    Where it runs them from is not always written: it may start from its own folder, or
+    from one it finds out. A path is looked for where the `cd`s of the script lead, then in
+    the folder of the session, in the script's own and in those above it, up to the
+    project; the first file found is taken for the one it means. What is installed with
+    the machine (`. /lib/lsb/init-functions`) is not read, like the programs in PATH."""
+    root = project_root(cwd)
+    session = Path(cwd or os.getcwd())
+    own = [script.parent]
+    if root is not None and is_inside(script, root):
+        own += [folder for folder in script.parent.parents if is_inside(folder, root)]
+    start = [session, *own]
+    where = start
+    found: dict[Path, str] = {}
+
+    def folders(raw: str) -> tuple[list[Path], str] | None:
+        """Where `raw` may start from, and the rest of it; None if it cannot be told."""
+        raw = re.sub(r"^\$(?:HOME|\{HOME\})(?=/|$)", "~", raw)
+        if (m := FOLDER_FOUND_AT_RUN_TIME.fullmatch(raw)):
+            return [*own, *where], m.group("rest") or "."
+        return None if NOT_LITERAL.search(raw) else ([*where, *start], os.path.expanduser(raw))
+
+    def read(text: str, depth: int) -> None:
+        nonlocal where
+        for shell_command in shell_commands(text):
+            command = plain_command(shell_command.values)[0]
+            if not command:
+                continue
+            if command[0] in ("cd", "pushd", "popd"):
+                operands = [w for w in command[1:] if not w.startswith("-")]
+                target = folders(operands[0]) if operands and command[0] != "popd" else None
+                where = list(dict.fromkeys(folder / target[1] for folder in target[0]))[:20] if target else start
+                continue
+            if depth < MAX_DEPTH:
+                for string in strings_of(command, shell_command.here, remote=False):
+                    read(string, depth + 1)
+            if os.path.basename(command[0]) == "find":
+                run = next((n for n, w in enumerate(command) if w in FIND_EXEC), len(command))
+                if not (command := without_prefixes(command[run + 1:])):
+                    continue
+            raw, kind = script_operand(command)
+            if raw in (None, "", "-") or (target := folders(raw)) is None:
+                continue
+            for folder in dict.fromkeys(target[0]):
+                path = Path(os.path.normpath(folder / target[1]))
+                try:
+                    if not path.is_file():
+                        continue
+                except OSError:
+                    continue
+                if not str(path).startswith(MACHINE_FOLDERS):
+                    if kind == "sourced":
+                        kind = "init" if env_manager_init(path) else "shell"
+                    found.setdefault(path, kind)
+                break
+
+    read(code, 0)
+    return list(found.items())
 
 
 def read_script(path: Path, kind: str = "") -> tuple[str, frozenset[str]] | None:
@@ -4625,7 +4700,7 @@ def approval_note(approval: str, path: Path) -> str:
     return ""
 
 
-def check_unscanned(path: Path, kind: str, why: str, config: dict) -> str:
+def check_unscanned(path: Path, kind: str, why: str, config: dict, name: str) -> str:
     """A script the rules did not read, for its size or for lack of time: the reason to
     ask for a confirmation, or "" if there is none.
 
@@ -4648,7 +4723,7 @@ def check_unscanned(path: Path, kind: str, why: str, config: dict) -> str:
         code = strip_interpreter_heredocs(strip_data_heredocs(code))
         if pattern := matches_any(config["deny_commands"], project_rules_text(strip_commit_messages(code))):
             deny(
-                f"the script {path.name} contains a forbidden command: command forbidden by the project "
+                f"the script {name} contains a forbidden command: command forbidden by the project "
                 f"configuration (.guardrail.json, rule {pattern!r})."
             )
         approval = "yes" if kind == "init" else script_approved(path, fingerprints, config)
@@ -4665,7 +4740,7 @@ def check_unscanned(path: Path, kind: str, why: str, config: dict) -> str:
     if not searched:
         advice = "Not even the project's deny_commands were looked for, so no approval can exempt it."
     return (
-        f"the script {path.name} was not checked: {why}. Read it, show the user what it does, "
+        f"the script {name} was not checked: {why}. Read it, show the user what it does, "
         f"and let them decide. {advice}{approval_note(approval, path)}"
     )
 
@@ -4686,12 +4761,40 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
     A confirmation waits for the scripts that follow on the line, too: until
     2026-12-21 the first script that asked answered for the line, and the
     deny_commands of a second one were never looked for.
+
+    The scripts that a shell script launches are judged like it, at every level: until
+    2026-12-22 `bash b.sh` asked and `bash a.sh`, which runs b.sh, passed.
     """
     kinds: dict[Path, str] = {}
     large: list[Path] = []
     unscanned: list[tuple[Path, str]] = []
     pending: Decision | None = None
-    for path in invoked_scripts(text, cwd, kinds, large):
+    scripts = invoked_scripts(text, cwd, kinds, large)
+    root = project_root(cwd)
+    names: dict[Path, str] = {}  # of those launched by another script: the path, and by which
+    chains: dict[Path, str] = {}
+    unread = ""
+
+    def follow(path: Path, code: str) -> None:
+        for further, how in scripts_launched_by(path, code, cwd):
+            if further in scripts or further in large:
+                continue
+            kinds[further] = how
+            chains[further] = f"{chains[path]} > {path.name}" if path in chains else path.name
+            shown = further.relative_to(root) if root is not None and further.is_relative_to(root) else further
+            names[further] = f"{shown}, launched by {chains[further]},"
+            if further.stat().st_size <= SCRIPT_MAX_BYTES:
+                scripts.append(further)
+            elif how != "direct" or not compiled_program(further):
+                large.append(further)
+
+    for position, path in enumerate(scripts):  # it grows: see follow
+        if path in chains and (position >= MAX_SCRIPTS or time.monotonic() - STARTED > SCAN_SECONDS):
+            unread = (
+                f"{len(scripts) - position} scripts, launched by {chains[path]}, were not checked: there are more than the hook "
+                "has time to read. Read them, show the user what they do, and let them decide."
+            )
+            break
         kind = kinds.get(path, "direct")
         if (script := read_script(path, kind)) is None:
             continue
@@ -4705,6 +4808,8 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
         code = without_comment_lines(content, path, shell)
         outside, Sudo.shows = Sudo.shows, False
         try:
+            if shell and kind != "init":
+                in_time(lambda: follow(path, code), SCAN_SECONDS)
             if not in_time(lambda: check_bash(code, rules, cwd, depth=1, shell=shell), SCAN_SECONDS):
                 unscanned.append((path, f"reading its {len(content) // 1024} KiB takes longer than the hook has"))
         except Decision as found:
@@ -4712,12 +4817,12 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
             # list, and applies even inside an approved script. The same for the
             # removal of .guardrail.json: a script does not turn guardrail off.
             if found.reason.startswith("command forbidden by the project configuration") or TURNS_GUARDRAIL_OFF in found.reason:
-                deny(f"the script {path.name} contains a forbidden command: {found.reason}")
+                deny(f"the script {names.get(path, path.name)} contains a forbidden command: {found.reason}")
             if approval == "yes" or pending is not None:
                 continue
             pending = Decision(
                 "ask",
-                f"the script {path.name} contains a command that guardrail would block if launched "
+                f"the script {names.get(path, path.name)} contains a command that guardrail would block if launched "
                 f"directly — {found.reason} Read it, show it to the user, and let them decide."
                 f"{approval_note(approval, path)}",
             )
@@ -4725,10 +4830,10 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
             Sudo.shows = outside
     limit = SCRIPT_MAX_BYTES // 1024
     unscanned += [(path, f"it is over the {limit} KiB the hook reads") for path in large]
-    reasons = [check_unscanned(path, kinds.get(path, "direct"), why, config) for path, why in unscanned]
+    reasons = [check_unscanned(path, kinds.get(path, "direct"), why, config, names.get(path, path.name)) for path, why in unscanned]
     if pending is not None:
         raise pending
-    for reason in filter(None, reasons):
+    for reason in filter(None, [*reasons, unread]):
         ask(reason)
 
 

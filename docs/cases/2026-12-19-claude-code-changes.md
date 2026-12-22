@@ -151,7 +151,8 @@ scripts over the limit still on disk were launched 8 times, all the same Python 
 - A large script launched by another script is not reported: the scan of the content
   has always stopped at the scripts the line itself launches (those inside
   `bash -c "…"` came the day after, see
-  [2026-12-20](2026-12-20-scripts-that-passed-unread.md)).
+  [2026-12-20](2026-12-20-scripts-that-passed-unread.md), and those launched by another
+  script on [2026-12-22](2026-12-22-scripts-launched-by-scripts.md)).
 - Windows has no such timer: there the size limit applies, the time limit does not.
 
 ## Found on the way
