@@ -115,6 +115,28 @@ def unscanned_scripts(home: Path, free: Path) -> int:
     script(".nvm/nvm.sh", "forbidden-tool\n", where=home)
     failures += check("large nvm.sh: deny_commands applies to it", run("source ~/.nvm/nvm.sh && node --version"), "deny")
 
+    # A script is not always UTF-8, and the shell runs it all the same.
+    latin = project / "latin.sh"
+    latin.write_bytes((dangerous + "# perch\u00e9\n").encode("latin-1"))
+    failures += check("Latin-1 script with a forbidden rsync: asks", run("bash latin.sh"), "ask")
+    failures += check("Latin-1 script: launched directly, asks", run("./latin.sh"), "ask")
+    configure(latin)
+    failures += check("Latin-1 script: approved by fingerprint, passes", run("bash latin.sh"), "allow")
+    latin.write_bytes((dangerous + "# perch\u00e8\n").encode("latin-1"))
+    failures += check("Latin-1 script: another letter is another content, asks", run("bash latin.sh"), "ask")
+    latin.write_bytes("# perch\u00e9\nforbidden-tool\n".encode("latin-1"))
+    failures += check("Latin-1 script: deny_commands applies", run("bash latin.sh"), "deny")
+    latin.write_bytes("# perch\u00e9\necho fine\n".encode("latin-1"))
+    failures += check("Latin-1 script: a harmless one passes", run("bash latin.sh"), "allow")
+    (free / "latin.sh").write_bytes(f"# perch\u00e9\nrm {project}/.guardrail.json\n".encode("latin-1"))
+    failures += check("Latin-1 script: where guardrail is off it cannot turn it off elsewhere", run("bash latin.sh", cwd=free), "deny")
+    (project / "tiny").write_bytes(b"\x7fELF\x02\x01\x01\0\xff\xfe" + dangerous.encode())
+    failures += check("small compiled program: not a script", run("./tiny"), "allow")
+    windows = project / "windows.sh"
+    windows.write_bytes(dangerous.replace("\n", "\r\n").encode())
+    configure(windows)
+    failures += check("script with Windows line endings: the fingerprint of sha256sum approves it", run("bash windows.sh"), "allow")
+
     # Below the limit, but the time is over before the scan is.
     slow = script("slow.sh", "#!/bin/sh\n", kib=200)
     failures += check("no time to scan a script: asks", run("bash slow.sh", hook=NO_TIME), "ask")
