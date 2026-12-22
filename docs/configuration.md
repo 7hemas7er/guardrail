@@ -3,6 +3,24 @@
 The keys of `.guardrail.json` are listed in the [README](../README.md#per-project-configuration).
 This page covers what doesn't fit there.
 
+## Confirmations already given: `remember_approvals`
+
+When you say yes to a file written outside the project, guardrail remembers it **for that
+session, for two hours**: the other files of the same folder are not asked about. The
+prompt says what a yes covers. In the home folder, and in the first folders of the disk
+(`/opt`, `/srv`), it covers that file only.
+
+It never covers a folder below, a secret, a home dotfile, the files that govern Claude Code
+and guardrail, or a link. Another session starts from nothing. Every other confirmation is
+asked every time: for a script that is launched all the time there is `allow_scripts`, below.
+
+How the yes is known: the write ran, after the hook had asked about it (the hook on
+`PostToolUse`). In the modes where nobody is asked nothing is noted. The notes are in
+`~/.claude/guardrail.approvals/`, as hashes; the agent may not write there.
+
+`"remember_approvals": false` in the project's `.guardrail.json`, or in `~/.guardrail.json`
+for every project, asks every time.
+
 ## Approved scripts: `allow_scripts`
 
 The hook reads every script that gets invoked, and if the script contains a

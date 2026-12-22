@@ -53,6 +53,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
+import approvals  # hooks/approvals.py: the confirmations already given in this session
 import extensions  # hooks/extensions.py: installs of skills and plugins, approved fingerprints
 import mask  # hooks/mask.py: masking of reserved terms, active only with the map
 
@@ -80,6 +81,8 @@ DEFAULT_CONFIG = {
     # exempt only the content scan, and only as long as the content does not change.
     "allow_scripts": [],
 }
+# `"remember_approvals": false` in any of the files: every confirmation is asked again.
+REMEMBER = "remember_approvals"
 
 # The entries of these keys are objects, not regexes: they must not be converted to strings.
 OBJECT_KEYS = frozenset({"allow_scripts"})
@@ -278,6 +281,7 @@ def is_active(cwd: str) -> bool:
 def load_config(cwd: str) -> dict:
     """Merges defaults, ~/.guardrail.json and the project's .guardrail.json."""
     config = {key: list(value) for key, value in DEFAULT_CONFIG.items()}
+    config[REMEMBER] = True
 
     sources: list[Path] = []
     override = os.environ.get("GUARDRAIL_CONFIG")
@@ -291,7 +295,9 @@ def load_config(cwd: str) -> dict:
 
     for source in sources:
         for key, value in _read_json(source).items():
-            if key in config and isinstance(value, list):
+            if key == REMEMBER:
+                config[REMEMBER] = config[REMEMBER] and value is not False
+            elif key in config and isinstance(value, list):
                 config[key].extend(value if key in OBJECT_KEYS else (str(item) for item in value))
     return config
 
@@ -381,10 +387,27 @@ def same_repository(path: Path, root: Path | None) -> bool:
 # ---------------------------------------------------------------------------
 
 class Decision(Exception):
-    def __init__(self, verdict: str, reason: str):
+    """`key`: for a confirmation that may be remembered, what a yes to it covers, in words
+    (see hooks/approvals.py). Empty: it is asked every time."""
+
+    def __init__(self, verdict: str, reason: str, key: str = ""):
         super().__init__(reason)
         self.verdict = verdict
         self.reason = reason
+        self.key = key
+
+
+class Remembered:
+    """What the person has already said yes to in this session, for the call being judged."""
+
+    given: frozenset[str] = frozenset()  # digests, from approvals.given
+    used = False  # a question was not asked because of it
+
+    @classmethod
+    def holds(cls, key: str) -> bool:
+        found = bool(key) and approvals.digest(key) in cls.given
+        cls.used = cls.used or found
+        return found
 
 
 class Verdicts:
@@ -411,12 +434,20 @@ class Verdicts:
             raise self.question
 
 
+class Sudo:
+    """`shows`: every `sudo` of the command being judged only shows something (see
+    sudo_only_shows). Not for the scripts it launches: what they do is not on the line."""
+
+    shows = False
+
+
 def deny(reason: str) -> None:
     raise Decision("deny", reason)
 
 
-def ask(reason: str) -> None:
-    raise Decision("ask", reason)
+def ask(reason: str, key: str = "") -> None:
+    if not Remembered.holds(key):
+        raise Decision("ask", reason, key)
 
 
 def matches_any(patterns: list[str], text: str) -> str | None:
@@ -1019,7 +1050,7 @@ PATTERN_SHORT_FLAG = re.compile(r"-[a-zA-Z]*[ef]")
 # the way to work around a block without going through Write/Edit.
 PROTECTED_PATH = re.compile(
     r"(?:^|[\s/\"'=])(?P<path>\.guardrail\.json|\.claude/settings(?:\.local)?\.json|\.claude/CLAUDE\.md"
-    r"|\.claude/(?P<plugin>plugins|hooks)(?:/[^\s\"']*)?|\.claude/(?:commands|skills|agents|rules)(?:/[^\s\"']*)?)",
+    r"|\.claude/(?P<plugin>plugins|hooks|guardrail\.approvals)(?:/[^\s\"']*)?|\.claude/(?:commands|skills|agents|rules)(?:/[^\s\"']*)?)",
     re.I,  # on NTFS (WSL, /mnt/c) .GUARDRAIL.JSON is the same file
 )
 SHELL_WRITER_CMDS = re.compile(
@@ -1753,6 +1784,14 @@ def shell_strings(text: str, remote: bool = True) -> list[str]:
     with any options (`-euo pipefail -c`), `eval …`, `ssh host …`, `bash <<< '…'`,
     also as the action of a `find -exec`. See inline_shell_payloads."""
     found: list[str] = []
+    for shell_command in shell_commands(text):
+        found += strings_of(plain_command(shell_command.values)[0], shell_command.here, remote)
+    return found
+
+
+def strings_of(command: list[str], here: str | None = None, remote: bool = True) -> list[str]:
+    """The strings one command, written plainly, passes to a shell."""
+    found: list[str] = []
 
     def read(command: list[str], here: str | None = None) -> None:
         if not command:
@@ -1788,8 +1827,7 @@ def shell_strings(text: str, remote: bool = True) -> list[str]:
                     read(without_prefixes(args[at:stop]))
                     at = stop
 
-    for shell_command in shell_commands(text):
-        read(plain_command(shell_command.values)[0], shell_command.here)
+    read(command, here)
     return found
 
 
@@ -4665,6 +4703,7 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
         shell = is_shell_script(path, content, "shell" if kind == "init" else kind)
         rules = config if shell else {**config, "ask_commands": []}
         code = without_comment_lines(content, path, shell)
+        outside, Sudo.shows = Sudo.shows, False
         try:
             if not in_time(lambda: check_bash(code, rules, cwd, depth=1, shell=shell), SCAN_SECONDS):
                 unscanned.append((path, f"reading its {len(content) // 1024} KiB takes longer than the hook has"))
@@ -4682,6 +4721,8 @@ def check_scripts(text: str, config: dict, cwd: str) -> None:
                 f"directly — {found.reason} Read it, show it to the user, and let them decide."
                 f"{approval_note(approval, path)}",
             )
+        finally:
+            Sudo.shows = outside
     limit = SCRIPT_MAX_BYTES // 1024
     unscanned += [(path, f"it is over the {limit} KiB the hook reads") for path in large]
     reasons = [check_unscanned(path, kinds.get(path, "direct"), why, config) for path, why in unscanned]
@@ -4938,7 +4979,7 @@ def check_shell_line(text: str, config: dict, cwd: str, depth: int, inherited: b
     verdicts.run(check_built_in_rules, text, config, cwd, depth, inherited)
     if shell and (plain := unwrapped(text)) != text:
         verdicts.run(check_built_in_rules, plain, config, cwd, depth, inherited, False)
-    if shell and any(privileged(command.values) for command in shell_commands(text)):
+    if shell and not Sudo.shows and any(privileged(command.values) for command in shell_commands(text)):
         verdicts.ask(SUDO_ASKS)
     if (pattern := matches_any(config["ask_commands"], rules_text)):
         verdicts.ask(f"command that requires confirmation per the project configuration (rule {pattern!r}).")
@@ -4946,6 +4987,98 @@ def check_shell_line(text: str, config: dict, cwd: str, depth: int, inherited: b
 
 
 SUDO_ASKS = "sudo: a privileged command. What does it do, and why does it need root? Confirm."
+# What only shows the state of the machine: with `sudo` in front too it changes nothing, and
+# is not asked about. In the sessions of one machine (2026-12-22) `journalctl`, `nft list`,
+# `systemctl status`, `ls` and `sudo -n true` were a good part of what `sudo` asked. None
+# of these prints a file: `sudo cat` and `sudo grep` read what only root may, and ask.
+#
+# These change nothing whatever their options are.
+SHOWS_ALWAYS = frozenset({"df", "du", "ls", "stat", "id", "uptime", "free", "lsblk", "whoami", "true"})
+# These by their first word, with only these options in front of it: in `docker -l info compose
+# up`, `systemctl -o cat start x` the first word that is not an option is the value of one.
+SHOWS_BY_WORD = {
+    "docker": (frozenset(), frozenset({"ps", "logs", "inspect", "images", "stats", "top", "port", "version", "info"})),
+    "systemctl": (
+        frozenset({"--no-pager", "-l", "--full", "-a", "--all", "-q", "--quiet", "--plain", "--no-legend", "--user", "--system"}),
+        frozenset({"status", "show", "is-active", "is-enabled", "is-failed", "is-system-running", "list-units", "list-timers", "list-unit-files",
+                   "list-sockets", "list-dependencies", "list-jobs", "get-default", "cat"}),
+    ),
+    "nft": (frozenset({"-a", "--handle", "-n", "-nn", "--numeric", "-s", "--stateless", "-j", "--json", "-y", "-t", "--terse"}), frozenset({"list"})),
+}
+# These by their options: the ones that write a file, delete or close something are not here
+# (`journalctl --vacuum-size`, `--cursor-file`, `ss -K`, `ss -D file`, `lsof -D`). The programs
+# take a long option cut short too: it is not here either.
+SHOWS_BY_OPTION = {
+    "journalctl": re.compile(
+        r"-[a-zA-Z0-9].*|--(?:unit|user-unit|user|system|lines|follow|no-tail|pager-end|catalog|dmesg|boot|list-boots|priority|facility|since|until"
+        r"|output|output-fields|no-pager|reverse|quiet|grep|case-sensitive|identifier|disk-usage|all|full|no-full|merge|utc|no-hostname"
+        r"|field|fields|header|cursor|after-cursor|show-cursor|directory|file|machine|namespace|verify|version|help)(?:=.*)?", re.S),
+    "ss": re.compile(
+        r"-[hHQOnralBoempTisEZzb460tudwxSM]*(?:[NfA].*)?|--(?:numeric|resolve|all|listening|options|extended|memory|processes|threads|info|summary|events"
+        r"|ipv4|ipv6|packet|tcp|mptcp|udp|dccp|raw|unix|sctp|vsock|family|query|socket|net|no-header|no-queues|oneline|version|help)(?:=.*)?", re.S),
+    "lsof": re.compile(r"\+.*|-(?![^icpudF]*D).*", re.S),  # not `-iUDP`, `-cDbus`: there the D belongs to a value
+}
+SHOWS_ARGUMENT = re.compile(r"[\w.:-]*")  # of `nft list`: a `;` in it starts another nft command
+
+
+def only_shows(values: list[str]) -> bool:
+    """Does this command, `sudo` included, only show something? Written in the plain way:
+    an option of sudo that is not here (`-e` edits, `-s`, `-i`, `-E`), an assignment, a
+    program by a path that is not the system's, a word that the shell or `xargs` fills
+    in are a no."""
+    at = next((n for n, v in enumerate(values) if os.path.basename(v) in PRIVILEGED), None)
+    if at is None or plain_command(values)[1] is None or any(os.path.basename(v) == "xargs" for v in values[:at]):
+        return False
+    rest = values[at + 1:]
+    while rest and rest[0].startswith("-"):
+        if rest[0] in ("-n", "--non-interactive", "-H", "--set-home"):
+            rest = rest[1:]
+        elif rest[0] in ("-u", "--user", "-g", "--group"):
+            rest = rest[2:]
+        else:
+            return False
+    if not rest or any(c in v for v in rest for c in "$`"):
+        return False
+    name, args = program_name(rest[0]), rest[1:]
+    if name in SHOWS_BY_WORD:
+        front, shows = SHOWS_BY_WORD[name]
+        while args and args[0] in front:
+            args = args[1:]
+        if not args or args[0] not in shows:
+            return False
+        return name != "nft" or all(v in front if v.startswith("-") else SHOWS_ARGUMENT.fullmatch(v) for v in args[1:])
+    if name in SHOWS_BY_OPTION:
+        options = SHOWS_BY_OPTION[name]
+        # `{--rotate,-n1}` is two options for the shell.
+        return all("{" not in v and (v[:1] not in ("-", "+") or v == "--" or options.fullmatch(v)) for v in args)
+    return name in SHOWS_ALWAYS
+
+
+def sudo_only_shows(command: str) -> bool:
+    """Does the command use `sudo`, and only to show something (only_shows)? A `sudo` the
+    reader does not find (in the code of a heredoc, in a variable) makes the count differ
+    from the times the text names it: no."""
+    command = joined_lines(command)  # `su\` newline `do` is one of them too
+    found = 0
+
+    def read(text: str, depth: int) -> bool:
+        nonlocal found
+        if depth > MAX_DEPTH:
+            return False
+        for shell_command in shell_commands(shell_text(text)):
+            values = shell_command.values
+            if privileged(values):
+                if not only_shows(values):
+                    return False
+                found += 1
+            inner = plain_command(values)[0]
+            if not all(read(string, depth + 1) for string in strings_of(inner, shell_command.here)):
+                return False
+        return True
+
+    # Not `echo sudo-ok` and `echo 'sudo: yes'`: that is another word, or prose.
+    named = len(re.findall(r"\b(?:sudo|doas)\b(?![-:])", command))
+    return named > 0 and read(command, 0) and found == named
 
 
 def check_built_in_rules(text: str, config: dict, cwd: str, depth: int, inherited: bool, scripts: bool = True) -> None:
@@ -5035,7 +5168,7 @@ def check_built_in_rules(text: str, config: dict, cwd: str, depth: int, inherite
 
     # Privileges: never silently
     # `(sudo, by hand)` and `sudo = "…"` in the text of a program are prose and a variable.
-    if re.search(r"(?:^|[;&|(]\s*|\s-(?:exec|ok)(?:dir)?\s+)sudo\b(?!\s*[,=+)])", text):
+    if not Sudo.shows and re.search(r"(?:^|[;&|(]\s*|\s-(?:exec|ok)(?:dir)?\s+)sudo\b(?!\s*[,=+)])", text):
         ask(SUDO_ASKS)
     verdicts.settle()
 
@@ -5571,7 +5704,7 @@ SECRET_TAILS = ((".docker", "config.json"), ("gh", "hosts.yml"))
 # (projects/, todos/, debug/...) is Claude Code's internal state and is not touched here.
 CLAUDE_HOME_GOVERNANCE = {"settings.json", "settings.local.json", "CLAUDE.md", "keybindings.json"}
 CLAUDE_HOME_GOVERNANCE_DIRS = {"commands", "skills", "agents", "rules", "output-styles"}
-CLAUDE_HOME_CODE_DIRS = {"plugins", "hooks"}
+CLAUDE_HOME_CODE_DIRS = {"plugins", "hooks", "guardrail.approvals"}  # the last one: hooks/approvals.py
 
 
 def target_path(tool_input: dict) -> Path | None:
@@ -5688,11 +5821,23 @@ def check_bash_guardrail(cmd: str, cwd: str = "", depth: int = 0, in_script: boo
     verdicts.settle()
 
 
+def notes_a_yes(command: list[str]) -> bool:
+    """`python3 …/mask.py output`: run by hand it would answer a question in the place of
+    the person."""
+    if not command or "-m" in command[1:3]:
+        return False
+    names = [os.path.basename(word) for word in command]
+    runs = names[0] in ("mask.py", "run-python.sh") or names[0] in SHELL_INTERPRETERS or INTERPRETERS.fullmatch(names[0]) is not None
+    return runs and "mask.py" in names and "output" in names
+
+
 def _check_guardrail_text(cmd: str, cwd: str, depth: int, in_script: bool) -> None:
     text = backticks_to_substitutions(strip_inert_heredocs(strip_data_heredocs(cmd)))
     text = quiet_quoted_arguments(text)
     verdicts = Verdicts()
     verdicts.run(check_protected_writes, text, cwd, depth == 0)
+    if not in_script and any(notes_a_yes(plain_command(c.values)[0]) for c in shell_commands(text)):
+        deny("this is the hook that notes a confirmation given by the person: only Claude Code runs it.")
     if depth >= MAX_DEPTH:
         verdicts.settle()
         return
@@ -5836,8 +5981,23 @@ def check_write(tool_input: dict, cwd: str) -> None:
     if not any(is_inside(path, base) for base in allowed) and not same_repository(path, root):
         ask(
             f"write outside the project ({raw}; project: {root}). The home, other repos and the "
-            "system directories are touched only on explicit request. Confirm? (guardrail: RULES-CORE.md 5)"
+            "system directories are touched only on explicit request. Confirm? (guardrail: RULES-CORE.md 5)",
+            key=write_key(path),
         )
+
+
+def write_key(path: Path) -> str:
+    """What a yes to a write outside the project covers: the folder the file is really in.
+    Only the file, in the home and in the first folders of the disk, where unrelated things
+    stand side by side; nothing through a link, which may lead anywhere tomorrow."""
+    try:
+        if path.is_symlink():
+            return ""
+        real = path.resolve()
+        wide = real.parent == Path.home().resolve() or len(real.parent.parts) <= 2
+    except (OSError, RuntimeError):
+        return ""
+    return f"writing {real} again" if wide else f"writing the other files in {real.parent}"
 
 
 # ---------------------------------------------------------------------------
@@ -5886,9 +6046,12 @@ def decide(payload: dict) -> None:
         return
 
     config = load_config(cwd)
+    if config[REMEMBER]:
+        Remembered.given = approvals.given(str(payload.get("session_id") or ""))
 
     if tool in SHELL_TOOLS:
         command = str(tool_input.get("command", ""))
+        Sudo.shows = sudo_only_shows(command)
         try:
             check_bash_guardrail(command, cwd)
             suspended = None
@@ -5983,12 +6146,18 @@ def main() -> int:
     try:
         decide({**payload, "tool_input": effective})
     except Decision as decision:
-        reason = mask.mask(decision.reason, pairs)
+        reason = decision.reason
+        if decision.verdict == "ask" and decision.key and load_config(cwd)[REMEMBER]:
+            approvals.asked(payload, decision.key)
+            reason += f" (For two hours, in this session, a yes also covers {decision.key}.)"
+        reason = mask.mask(reason, pairs)
         log_decision(payload, decision.verdict, reason)
         emit(decision.verdict, reason, None if decision.verdict == "deny" else rewritten)
         return 0
     except Exception as exc:  # noqa: BLE001 — a bug in the guard must never block the work
         print(f"[guardrail] internal error, tool let through: {mask.mask(str(exc), pairs)}", file=sys.stderr)
+    if Remembered.used:
+        log_decision(payload, "remembered", "already confirmed in this session")
     emit(updated_input=rewritten)
     return 0
 
