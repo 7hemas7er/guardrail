@@ -12,6 +12,9 @@
 - **Do not discard other people's work**: `git reset --hard`,
   `git checkout -- .`, `git clean -f` delete uncommitted changes that may not
   be yours (shared worktrees, parallel sessions). First `git status`, then ask.
+  The hook looks too, for `reset --hard` and `branch -D`, and asks only when
+  something would be lost: no question means that git found nothing, not that
+  looking is no longer needed.
 - **`git clean -x` never**: it also removes ignored files, that is `.env` and
   the local credentials.
 - **Secrets in git**: no non-`.example` `.env`, no SQL dump, no token in
@@ -54,9 +57,11 @@ minors. These rules apply regardless of the repo.
 | `git push --force`, `-f`, refspec `+ref` | BLOCK |
 | `git push --force-with-lease` | CONFIRM |
 | `git clean -x` / `-X` | BLOCK |
-| `git clean -f`, `git reset --hard`, `git checkout -- .`, `git restore .` | CONFIRM |
+| `git clean -f`, `git checkout -- .`, `git restore .` | CONFIRM |
+| `git reset --hard` | CONFIRM if it would lose uncommitted changes, files git does not follow, or commits found nowhere else, or if that cannot be told |
 | `git push --delete`, refspec `:branch` (deletes a branch or a tag on the remote) | CONFIRM |
-| `git branch -D`, `git stash drop`, `git stash clear` | CONFIRM |
+| `git branch -D` | CONFIRM if it would lose commits found in no other branch, remote branch or tag, or if that cannot be told |
+| `git stash drop`, `git stash clear` | CONFIRM |
 | GitHub MCP tool that closes, deletes or archives (`state: closed`, `delete_*`) | CONFIRM |
 | GitHub MCP tool that modifies a repo marked production in `prod_patterns` | BLOCK |
 

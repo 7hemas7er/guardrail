@@ -55,6 +55,7 @@ from typing import NamedTuple
 
 import approvals  # hooks/approvals.py: the confirmations already given in this session
 import extensions  # hooks/extensions.py: installs of skills and plugins, approved fingerprints
+import git_loss  # hooks/git_loss.py: what a `reset --hard` or a `branch -D` would lose, asked to git
 import mask  # hooks/mask.py: masking of reserved terms, active only with the map
 
 # ---------------------------------------------------------------------------
@@ -440,6 +441,16 @@ class Sudo:
     sudo_only_shows). Not for the scripts it launches: what they do is not on the line."""
 
     shows = False
+
+
+class GitLoss:
+    """What the `git reset --hard`, or the `git branch -D`, of the command being judged would
+    lose, as git says (git_losses): "" for nothing. The kind that is not here was not looked
+    at, and asks. It is about the line itself: not about the strings it passes to a shell,
+    nor the scripts and the code it launches."""
+
+    found: dict[str, str] = {}
+    spared = False  # a question was not asked because of it
 
 
 def deny(reason: str) -> None:
@@ -5186,10 +5197,296 @@ def sudo_only_shows(command: str) -> bool:
     return named > 0 and read(command, 0) and found == named
 
 
+RESET_HARD = re.compile(r"\bgit\b[^;|]*\breset\s+--hard\b")
+BRANCH_DELETE = re.compile(r"\bgit\b[^;|]*\bbranch\b[^;|]*\s-D\b")
+GIT_OPTIONS_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"})
+# What may stand on the line with one of the two without changing what it loses. These only
+# show something, whatever their options are.
+ONLY_READ = frozenset({"ls", "cat", "head", "tail", "wc", "echo", "printf", "grep", "pwd", "date", "true", "exit"})
+GIT_ONLY_READS = frozenset({"status", "log", "show", "diff", "rev-parse", "rev-list", "merge-base", "ls-files", "ls-tree", "cat-file", "describe",
+                            "for-each-ref", "grep", "blame", "shortlog"})
+# These may write files, but not the branches.
+LEAVE_THE_BRANCHES = frozenset({"ssh", "sleep", "cut", "sort", "tr", "jq"})
+GH_ON_THE_REMOTE = frozenset({"pr", "run", "issue", "api", "release", "workflow"})
+GH_ON_THE_BRANCHES = re.compile(r"checkout|co|develop|--delete-branch(?:=.*)?|-[a-zA-Z]*d")
+# The git commands after which every branch and tag still leads to the commits it led to:
+# those that make a new one or move one forward, with only these options. What is not an
+# option must be a plain name: `:x` and `+x` of a push or a fetch overwrite and delete.
+KEEP_THE_REFS = {
+    "add": None, "merge": None,  # whatever their options are
+    "branch": frozenset({"--show-current", "-a", "--all", "-r", "-v", "-vv", "--list", "--merged", "--no-merged", "--contains"}),
+    "tag": frozenset({"-l", "--list", "--contains"}),
+    "switch": frozenset({"-q", "--quiet", "-c", "--create", "--detach"}),
+    "checkout": frozenset({"-q", "--quiet", "-b", "--detach"}),
+    "push": frozenset({"-q", "--quiet", "-u", "--set-upstream"}),
+    "fetch": frozenset({"-q", "--quiet", "--all", "--tags"}),
+    "pull": frozenset({"-q", "--quiet", "--ff-only"}),
+    "stash": frozenset(),
+    "worktree": frozenset({"-q", "--quiet", "-b", "--detach"}),  # not `remove --force`: the changes in it would go too
+}
+MAX_FOLDERS = 8
+BETWEEN_COMMANDS = re.compile(r"[ \t]*(&&|\|\||[;|\n])\s*")
+QUIET_REDIRECT = re.compile(r"(?:&|\d)?>>?[ \t]*/dev/null(?![\w/.])|\d?>&\d(?![\w/.])")
+# Written as they are: nothing for the shell to fill in.
+COMMIT_NAME = re.compile(r"[\w@][\w./@^~{}+-]*")
+BRANCH_NAME = re.compile(r"\w[\w./@+=#-]*")
+
+
+@functools.lru_cache(maxsize=64)
+def losing_kinds(text: str) -> frozenset[str]:
+    """Is there a `git reset --hard` ("reset") or a `git branch -D` ("branch") among the commands
+    of `text`, in any of the ways git takes them? Until 2026-12-28 only the two regexes
+    looked, and `git reset -q --hard`, `git branch -Dq x`, `git branch -d -f x` passed."""
+    kinds = set()
+    for command in shell_commands(text):
+        values = plain_command(command.values)[0]
+        if not values or os.path.basename(values[0]) != "git":
+            continue
+        n = 1
+        while n < len(values) and values[n].startswith("-"):
+            n += 2 if values[n] in GIT_OPTIONS_WITH_VALUE else 1
+        name, args = "".join(values[n:n + 1]), values[n + 1:]
+        args = args[: args.index("--")] if "--" in args else args
+        letters = "".join(arg for arg in args if re.fullmatch(r"-[a-zA-Z]+", arg))
+        if name == "reset" and any(re.fullmatch(r"--ha(?:rd?)?", arg) for arg in args):
+            kinds.add("reset")
+        if name == "branch" and ("D" in letters or ("d" in letters or "--delete" in args) and ("f" in letters or "--force" in args)):
+            kinds.add("branch")
+    return frozenset(kinds)
+
+
+class GitCommand(NamedTuple):
+    folder: str | None  # of its `-C`
+    name: str
+    args: list[str]
+
+
+def git_command(text: str, command: ShellCommand) -> GitCommand | None:
+    """`command`, if it is git written in the plain way: a variable in front, a `-c` that
+    changes its configuration, another path to it are a no."""
+    words = command.words
+    if words[0].value != "git":
+        return None
+    folder, n = None, 1
+    while n < len(words) and words[n].value.startswith("-"):
+        if words[n].value == "-C" and folder is None and n + 1 < len(words):
+            if (folder := written_path(text, words[n + 1])) is None:
+                return None
+            n += 1
+        elif words[n].value != "--no-pager":
+            return None
+        n += 1
+    return GitCommand(folder, words[n].value, [word.value for word in words[n + 1:]]) if n < len(words) else None
+
+
+def written_path(text: str, word: ShellWord) -> str | None:
+    """The path `word` stands for, if the line spells it out."""
+    if text.startswith("~/", word.start):
+        return os.path.expanduser(word.value) if not re.search(r"[$`*?\[\]{}]", word.value) else None
+    return None if not word.value or re.search(r"[$`*?\[\]{}]|^[-~]", word.value) else word.value
+
+
+def changes_nothing(text: str, command: ShellCommand, kind: str) -> bool:
+    """Does `command`, which runs before a `reset --hard` or a `branch -D`, leave as it is
+    what that one would lose? For the first the files, the branches and where HEAD is; for the
+    second the branches only."""
+    written = QUIET_REDIRECT.sub("", text[command.start:command.end])
+    if re.search(r"`|\\['\"]", written) or re.search(r"[<>]", re.sub(r"'[^']*'|\"[^\"]*\"", "", written)):
+        return False
+    name, git = command.words[0].value, git_command(text, command)
+    if git is None:
+        return name in ONLY_READ or name == "cd" or (kind == "branch" and (name in LEAVE_THE_BRANCHES or name == "gh" and gh_keeps_the_refs(command.values)))
+    if kind == "branch":
+        # A new commit may be on the very branch that is deleted next, and git was asked before.
+        if git.name == "commit" or (git.name == "merge" and "--ff-only" not in git.args):
+            return False
+        return keeps_the_refs(git) or git.name == "branch" and branches_deleted(git) is not None
+    return git_only_reads(git)
+
+
+def git_only_reads(git: GitCommand) -> bool:
+    if git.name in GIT_ONLY_READS:
+        return not any(arg.startswith("--ou") for arg in git.args)  # `--output=file`, cut short too
+    return (git.name, git.args[:1]) in (("branch", ["--show-current"]), ("worktree", ["list"]), ("stash", ["list"]))
+
+
+def keeps_the_refs(git: GitCommand) -> bool:
+    """After `git`, does every branch and tag still lead to the commits it led to?"""
+    if git_only_reads(git):
+        return True
+    options = [arg for arg in git.args if arg.startswith("-")]
+    names = [arg for arg in git.args if not arg.startswith("-")]
+    if git.name == "commit":
+        return not any(arg.startswith("--am") for arg in options)
+    if git.name not in KEEP_THE_REFS:
+        return False
+    known = KEEP_THE_REFS[git.name]
+    if known is None:
+        return True
+    single = [f"-{letter}" for option in options if re.fullmatch(r"-[a-zA-Z]{2,}", option) and option not in known for letter in option[1:]]
+    if not all(option in known for option in [*single, *(o for o in options if not re.fullmatch(r"-[a-zA-Z]{2,}", o))]):
+        return False
+    if git.name == "pull":  # it may rebase
+        return "--ff-only" in options and all(map(BRANCH_NAME.fullmatch, names))
+    if git.name == "stash":
+        return names[:1] == ["list"]
+    if git.name == "worktree":
+        return names[:1] in (["list"], ["prune"], ["add"], ["remove"])
+    return all(map(BRANCH_NAME.fullmatch, names))
+
+
+def gh_keeps_the_refs(values: list[str]) -> bool:
+    return values[1:2] != [] and values[1] in GH_ON_THE_REMOTE and not any(GH_ON_THE_BRANCHES.fullmatch(v) for v in values[1:])
+
+
+def takes_nothing_away(text: str, command: ShellCommand) -> bool:
+    """Does `command`, which runs after a `reset --hard` or a `branch -D`, leave the branches and
+    the tags that hold the commits? Of the programs only git and gh are looked at: any
+    other could do as much in the next command."""
+    first = next((n for n, word in enumerate(command.words) if word.value not in SHELL_KEYWORDS), len(command.words))
+    command = command._replace(words=command.words[first:])
+    values = plain_command(command.values)[0] if command.words else []
+    program = os.path.basename(values[0]) if values else ""
+    if program == "gh":
+        return gh_keeps_the_refs(values)
+    if program != "git":
+        return program != "find" or "git" not in values  # `-exec git …`
+    git = git_command(text, command)
+    return git is not None and keeps_the_refs(git)
+
+
+def nothing_taken_away(text: str, depth: int = 0) -> bool:
+    """takes_nothing_away for all of `text`, also in the strings it passes to a shell here."""
+    text = backticks_to_substitutions(text)
+    return all(takes_nothing_away(text, command) for command in shell_commands(text)) and (
+        depth >= MAX_DEPTH or all(nothing_taken_away(string, depth + 1) for string in shell_strings(text, remote=False)))
+
+
+def branches_deleted(git: GitCommand) -> list[str] | None:
+    """The names of a `git branch -D` that says nothing else."""
+    names = [arg for arg in git.args if arg not in ("-D", "-q", "--quiet")]
+    return names if names and "-D" in git.args and all(BRANCH_NAME.fullmatch(name) for name in names) else None
+
+
+def folders_reached(text: str, before: list[ShellCommand], between: list[str], cwd: str) -> set[str] | None:
+    """The folders the line may be in after the commands `before`, each with what stands in
+    front of it in `between`; the last one there is what stands after them. More than one
+    if a `cd` may not have run."""
+    folders = {cwd}
+    for n, command in enumerate(before):
+        if command.words[0].value != "cd":
+            continue
+        target = written_path(text, command.words[1]) if len(command.words) == 2 else None
+        if target is None or "|" in (between[n], between[n + 1]):  # in a pipe it moves a subshell
+            return None
+        moved = {os.path.normpath(os.path.join(folder, target)) for folder in folders}
+        runs = between[n] in ("", ";", "\n") and all(map(os.path.isdir, moved))
+        needed = between[n] != "||" and set(between[n + 1:]) <= {"&&", "|"}  # without it, nothing after it runs
+        folders = moved if runs or needed else folders | moved
+        if len(folders) > MAX_FOLDERS:
+            return None
+    return folders
+
+
+def git_losses(command: str, cwd: str) -> dict[str, str]:
+    """What the `git reset --hard` or the `git branch -D` of `command` would lose (GitLoss).
+
+    Git is asked before the line runs, so the answer holds only if nothing on the line
+    changes it: the commands in front must be among those that do not (changes_nothing), one
+    after the other, outside loops, functions and parentheses, and the git commands that
+    follow must not take away the branch that holds the commits (nothing_taken_away). The
+    repository must be the project's: elsewhere rule 5 wants the question. In every other
+    case nothing is said, and the question is asked."""
+    if not cwd or ("--hard" not in command and "-D" not in command):
+        return {}
+    text = joined_lines(command)
+    if len(kinds := losing_kinds(text)) != 1:
+        return {}
+    kind = next(iter(kinds))
+    commands = sorted(shell_commands(text), key=lambda c: c.start)
+    ours = []
+    for n, found in enumerate(commands):
+        git = git_command(text, found)
+        if git is not None and (git.name == "reset" and "--hard" in git.args if kind == "reset" else git.name == "branch" and "-D" in git.args):
+            ours.append((n, git))
+    # As many as the text names: one that is not read here (in code, in a string) is a no.
+    named = len(re.findall(r"(?<![\w-])--hard\b" if kind == "reset" else r"(?<!\S)-D\b", text))
+    if not ours or named != len(ours):
+        return {}
+    last = ours[-1][0]
+    if not all(changes_nothing(text, c, kind) for c in commands[:last]) or not nothing_taken_away(text[commands[last].end:]):
+        return {}
+    # The commands inside a `$(…)` run too, but move nobody and separate nothing.
+    line: list[ShellCommand] = []
+    for found in commands[: last + 1]:
+        if not line or found.start >= line[-1].end:
+            line.append(found)
+    if line[-1] is not commands[last] or text[: line[0].start].strip():
+        return {}
+    between = [""]
+    for one, other in zip(line, line[1:]):
+        if (separator := BETWEEN_COMMANDS.fullmatch(text, one.end, other.start)) is None:
+            return {}
+        between.append(separator[1])
+    acting = 0  # in a pipe the commands run together: no more than one may act on the repository
+    for separator, found in zip(between, line):
+        git = git_command(text, found)
+        acting = acting * (separator == "|") + (found.words[0].value in ("git", "gh") and not (git and git_only_reads(git)))
+        if acting > 1:
+            return {}
+    # What runs together with it, in the background or down a pipe, must not touch the repository.
+    end = line[-1].end
+    if re.match(r"\s*&(?!&)", text[end:]):
+        return {}
+    for found in commands[last + 1:]:
+        if found.start >= end:
+            if not re.fullmatch(r"\s*\|&?\s*", text[end:found.start]):
+                break
+            if found.words[0].value == "git" or not changes_nothing(text, found, "branch"):
+                return {}
+            end = found.end
+
+    names: list[str] = []
+    places: set[str] = set()
+    for n, git in ours:
+        at = line.index(commands[n]) if commands[n] in line else None
+        folders = folders_reached(text, line[:at], between[: at + 1], cwd) if at is not None else None
+        if folders is None:
+            return {}
+        places |= {os.path.join(folder, git.folder or "") for folder in folders}
+        if kind == "branch":
+            if (deleted := branches_deleted(git)) is None:
+                return {}
+            names += deleted
+    project = git_root(Path(cwd).resolve())
+    repository = project and repository_of(project)
+    for place in places:
+        other = git_root(Path(place).resolve())
+        if repository is None or other is None or repository_of(other) != repository:
+            return {}
+    fetches = any(word.value in ("fetch", "pull", "push") for c in commands for word in c.words)
+    if kind == "branch":
+        losses = [git_loss.lost_by_branch_delete(place, names, fetches) for place in places]
+    else:
+        args = [arg for arg in ours[0][1].args if arg not in ("--hard", "-q", "--quiet")]
+        if len(args) > 1 or not all(COMMIT_NAME.fullmatch(arg) for arg in args):
+            return {}
+        losses = [git_loss.lost_by_reset(place, *(args or ["HEAD"]), fetches) for place in places]
+    return {kind: next(filter(None, losses), "")}
+
+
 def check_built_in_rules(text: str, config: dict, cwd: str, depth: int, inherited: bool, scripts: bool = True) -> None:
     """The rules that do not come from the project, on one reading of the line."""
     verdicts = Verdicts()
     run, ask = verdicts.run, verdicts.ask
+
+    def ask_if_it_loses(kind: str, reason: str) -> None:
+        loss = GitLoss.found.get(kind) if depth == 0 else None
+        if loss == "":
+            GitLoss.spared = True
+        else:
+            ask(f"{reason} Here it would lose {loss}. Confirm?" if loss else f"{reason} Confirm?")
+
     run(check_inline_shell, text, config, cwd, depth, inherited)
     # What check_inline_shell has just judged is not judged again from outside;
     # beyond MAX_DEPTH it judged nothing, and everything is read from here.
@@ -5234,12 +5531,12 @@ def check_built_in_rules(text: str, config: dict, cwd: str, depth: int, inherite
             deny("git clean -x/-X: also deletes ignored files, that is .env and the local credentials.")
         if re.search(r"\bgit\b[^;|]*\bclean\b[^;|]*\s-[a-zA-Z]*f", text):
             ask("git clean -f: deletes untracked files, not recoverable. Confirm?")
-        if re.search(r"\bgit\b[^;|]*\breset\s+--hard\b", text):
-            ask("git reset --hard: discards uncommitted changes. Confirm?")
+        if RESET_HARD.search(text) or "reset" in losing_kinds(text):
+            ask_if_it_loses("reset", "git reset --hard: discards uncommitted changes.")
         if re.search(r"\bgit\b[^;|]*\b(checkout|restore)\s+(--\s+)?\.(\s|$)", text):
             ask("git checkout/restore .: discards all local changes. Confirm?")
-        if re.search(r"\bgit\b[^;|]*\bbranch\b[^;|]*\s-D\b", text):
-            ask("git branch -D: deletes a branch even if it has not been merged. Confirm?")
+        if BRANCH_DELETE.search(text) or "branch" in losing_kinds(text):
+            ask_if_it_loses("branch", "git branch -D: deletes a branch even if it has not been merged.")
         if re.search(r"\bgit\b[^;|]*\bstash\s+(drop|clear)\b", text):
             ask("git stash drop/clear: stashed work that disappears. Confirm?")
 
@@ -6158,6 +6455,10 @@ def decide(payload: dict) -> None:
         command = str(tool_input.get("command", ""))
         Sudo.shows = sudo_only_shows(command)
         try:
+            GitLoss.found = git_losses(command, cwd)
+        except Exception:  # noqa: BLE001 — git_loss.Unknown, or an error of ours: the question is asked
+            GitLoss.found = {}
+        try:
             check_bash_guardrail(command, cwd)
             suspended = None
         except Decision as found:
@@ -6263,6 +6564,8 @@ def main() -> int:
         print(f"[guardrail] internal error, tool let through: {mask.mask(str(exc), pairs)}", file=sys.stderr)
     if Remembered.used:
         log_decision(payload, "remembered", "already confirmed in this session")
+    if GitLoss.spared:
+        log_decision(payload, "nothing-lost", "git reset --hard or branch -D: git says that nothing would be lost")
     emit(updated_input=rewritten)
     return 0
 

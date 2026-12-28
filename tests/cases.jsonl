@@ -46,7 +46,7 @@
 {"name": "git stash clear", "tool_name": "Bash", "tool_input": {"command": "git stash clear"}, "expect": "ask"}
 {"name": "git clean -fdx", "tool_name": "Bash", "tool_input": {"command": "git clean -fdx"}, "expect": "deny"}
 {"name": "git clean -fd", "tool_name": "Bash", "tool_input": {"command": "git clean -fd"}, "expect": "ask"}
-{"name": "git reset --hard", "tool_name": "Bash", "tool_input": {"command": "git reset --hard HEAD~1"}, "expect": "ask"}
+{"name": "git reset --hard, to a commit that is not there: what it would lose cannot be told", "tool_name": "Bash", "tool_input": {"command": "git reset --hard feat/old"}, "expect": "ask"}
 {"name": "git checkout -- .", "tool_name": "Bash", "tool_input": {"command": "git checkout -- ."}, "expect": "ask"}
 {"name": "git status: ok", "tool_name": "Bash", "tool_input": {"command": "git status --short && git log --oneline -5"}, "expect": "allow"}
 {"name": "artisan migrate:fresh", "tool_name": "Bash", "tool_input": {"command": "php artisan migrate:fresh --seed"}, "expect": "deny"}
