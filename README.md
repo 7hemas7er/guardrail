@@ -203,6 +203,7 @@ python3 tests/test_activation.py     # on only where .guardrail.json exists
 python3 tests/test_session_start.py   # injected rules and one-time notices
 python3 tests/test_mask.py            # masking: real commands, rewritten results
 python3 tests/test_extensions.py      # skills and plugins: fingerprints, approvals, inventory
+python3 tests/test_git_loss.py        # reset --hard and branch -D: what they would lose
 ```
 
 A new rule comes with its test case and with the reason (the incident or near
@@ -221,6 +222,7 @@ hooks/guard.py            PreToolUse hook: allow / ask / deny, and input rewritt
 hooks/session-start.py    SessionStart hook: injects RULES-CORE.md in active projects, asks in the others,
                           reports the installed extensions nobody approved
 hooks/extensions.py       skills and plugins: install commands, fingerprint of a folder, inventory
+hooks/git_loss.py         what a reset --hard or a branch -D would lose, asked to git
 hooks/mask.py             masking of reserved terms: runner, PostToolUse and UserPromptSubmit hooks
 hooks/hooks.json          hook registration in the plugin
 skills/guardrail/         skill that loads the right service file

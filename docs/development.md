@@ -6,6 +6,7 @@ python3 tests/test_activation.py     # on only where .guardrail.json exists
 python3 tests/test_session_start.py   # injected rules and one-time notices
 python3 tests/test_mask.py            # masking: real commands, rewritten results
 python3 tests/test_extensions.py      # skills and plugins: fingerprints, approvals, inventory
+python3 tests/test_git_loss.py        # reset --hard and branch -D: what they would lose
 ```
 
 ## Test cases

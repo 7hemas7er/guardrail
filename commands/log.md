@@ -12,6 +12,11 @@ command reads it and summarizes it.
 Lines with `session` equal to `test` come from `tests/run.py` of a version
 before 0.12.0, run outside the sandbox: leave them out of every count.
 
+Lines with the verdict `remembered` or `nothing-lost` are questions that were not
+asked: a yes already given in the session, or a `git reset --hard` or `git branch -D`
+that git says would lose nothing. They are not blocks nor confirmations: count them
+apart.
+
 ## 1. Read the log
 
 ```
